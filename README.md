@@ -69,6 +69,42 @@ Totals check out: every balance on the statement matches the rows.
 | `1` | No CSV was written: the file is missing or isn't a readable PDF, no table was found, or OCR is needed but Tesseract isn't installed. |
 | `2` | The CSV was written, but the rows don't add up to the statement's balances. The warnings say which rows. |
 
+### How this differs from the Week 1 brief
+
+By default, the CSV is a faithful copy of the statement's table, which is not the format the
+Week 1 brief asked for. The amounts are the same; only the layout differs:
+
+| Week 1 brief | Default output |
+|---|---|
+| Three columns: `Date, Description, Amount` | The statement's own columns, e.g. `Date, Description, Withdrawals ($), Deposits ($), Balance ($)` |
+| Date as `DD/MM/YYYY` on every row | Dates as the bank prints them (`Dec 16`, `SEP 06`, `2026-08-04`), some without a year |
+| One amount: money in positive, money out negative | Separate withdrawal and deposit (debit and credit) columns, unsigned; card credits marked `CR` |
+| Credit card: use the transaction date | Both the transaction and posted dates |
+| Transactions only | Opening, closing and balance-forward rows included |
+
+To get the brief's format, add `--format brief`:
+
+```bash
+uv run bookkeeping "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" --format brief
+```
+
+```csv
+Date,Description,Amount
+06/09/2026,FLOURWORKS SUPPLY CO,-842.60
+09/09/2026,PAYMENT - THANK YOU,1500.00
+15/09/2026,RETURN - PACKAGING PLUS INC,32.50
+```
+
+- **Dates:** a date printed without a year takes its year from the statement period, so on a
+  Dec 2025–Jan 2026 statement `Dec 16` becomes `16/12/2025` and `Jan 02` becomes `02/01/2026`.
+- **Description:** the transaction's main line only. A wrapped second line, such as a city or
+  `USD 49.99 @ 1.371874`, is left out.
+- **Balance check:** the opening + transactions = closing check runs in both formats.
+
+The expected brief-format files for the three samples are in
+[`tests/expected_brief/`](tests/expected_brief/). The default stays the faithful table until Go Fig
+confirms which format they want.
+
 ### What the output looks like
 
 The CSV columns are whatever the statement's table uses. The expected outputs for the three
@@ -139,12 +175,16 @@ A few rules apply to every statement:
 uv run pytest --ignore=tests/test_part_one.py
 ```
 
-The starter task has 79 tests:
+The starter task has 99 tests:
 
 - **Expected output** ([`tests/test_sample_statements.py`](tests/test_sample_statements.py)).
   Each sample PDF is run through the CLI, the same way a user would run it. The output must
   match the hand-written CSV in [`tests/expected/`](tests/expected/) exactly: the header, every
   row and the row count.
+- **Brief format** ([`tests/test_brief_format.py`](tests/test_brief_format.py)). The same, for
+  `--format brief` against [`tests/expected_brief/`](tests/expected_brief/). It also checks that
+  each expected file ties to its statement's opening and closing balances, and covers the
+  conversion rules: signs, card credits, years from the statement period, and dropped balance rows.
 - **Integrity** ([`tests/integrity.py`](tests/integrity.py)). An independent checker that doesn't
   use the pipeline's code. It verifies the arithmetic (every running balance, and the card totals)
   and the structure (cell counts, date formats, no page furniture, no repeated header). It runs

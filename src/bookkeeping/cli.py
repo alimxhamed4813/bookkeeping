@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from . import pipeline
+from .normalize import BriefFormatError
 from .pdf_lines import OcrUnavailableError
 from .table import NoTableFoundError
 
@@ -18,6 +19,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "-o", "--output", type=Path, help="where to write the CSV (default: next to the PDF, same name, .csv)"
     )
+    parser.add_argument(
+        "--format",
+        choices=["table", "brief"],
+        default="table",
+        help="table (default): the statement's own columns, as printed. "
+        "brief: Date (DD/MM/YYYY), Description, Amount (money in positive), transactions only",
+    )
     args = parser.parse_args(argv)
 
     pdf: Path = args.pdf
@@ -27,11 +35,11 @@ def main(argv: list[str] | None = None) -> int:
     output = args.output or pipeline.default_output_path(pdf)
 
     try:
-        table, result = pipeline.convert(pdf, output)
+        row_count, result = pipeline.convert(pdf, output, args.format)
     except OcrUnavailableError as exc:
         print(f"Error: {pdf.name}: {exc}", file=sys.stderr)
         return 1
-    except NoTableFoundError as exc:
+    except (NoTableFoundError, BriefFormatError) as exc:
         print(f"Error: {pdf.name}: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:  # pdfplumber/pdfminer raise many types for damaged or non-PDF files
@@ -40,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for warning in result.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
-    print(f"Wrote {len(table.rows)} rows to {output}")
+    print(f"Wrote {row_count} rows to {output}")
     if result.reconciles:
         print("Totals check out: every balance on the statement matches the rows.")
     return 2 if result.reconciles is False else 0

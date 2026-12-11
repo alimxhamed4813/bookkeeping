@@ -39,6 +39,8 @@ class Column:
 class Table:
     header: list[str]
     rows: list[list[str]] = field(default_factory=list)
+    # Wrapped lines appended to a row's description, by row index, so the brief format can drop them.
+    details: dict[int, str] = field(default_factory=dict)
 
 
 def _header_token(word: Word) -> str:
@@ -135,6 +137,8 @@ def extract_table(lines: list[Line]) -> Table:
         ):
             col = layout.description_col
             last_row[col] = f"{last_row[col]} {line.text}".strip()
+            index = len(table.rows) - 1
+            table.details[index] = f"{table.details.get(index, '')} {line.text}".strip()
             last_line = line
         else:
             last_row = None

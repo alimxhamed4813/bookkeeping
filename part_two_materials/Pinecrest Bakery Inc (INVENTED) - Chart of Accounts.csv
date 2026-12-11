@@ -1,0 +1,34 @@
+Account Number,Account Name,Account Type,Default HST Code,Notes
+1000,Chequing - TD (invented),Bank,Exempt,Bank account
+1010,Business Credit Card (invented),Credit Card,Exempt,Card liability
+1200,Accounts Receivable,Asset,Exempt,Customer invoices
+1500,Equipment,Asset,HST 13%,Fixed asset
+1510,Accumulated Amortization,Asset,Exempt,Contra asset
+2000,Accounts Payable,Liability,Exempt,Vendor bills
+2100,HST Payable,Liability,Exempt,Tax remitted to CRA
+2200,Equipment Loan,Liability,Exempt,Loan liability
+3000,Owner's Equity,Equity,Exempt,Equity
+4000,Bread and Pastry Sales,Income,HST 13%,Main revenue
+4100,Catering Sales,Income,HST 13%,Catering revenue
+4200,Sales - Other,Income,HST 13%,Other sales
+5000,Cost of Sales - Flour and Grains,Cost of Sales,HST 13%,Ingredients
+5010,Cost of Sales - Dairy,Cost of Sales,HST 13%,Ingredients
+5020,Cost of Sales - Other Ingredients,Cost of Sales,HST 13%,Ingredients
+5100,Packaging and Supplies,Expense,HST 13%,Containers and bags
+6000,Advertising and Marketing,Expense,HST 13%,Online ads
+6100,Bank Charges,Expense,Exempt,Bank fees
+6150,Foreign Exchange Fees,Expense,Exempt,FX fees on card
+6200,Motor Vehicle Fuel,Expense,HST 13%,Fuel
+6210,Motor Vehicle Parking,Expense,HST 13%,Parking
+6300,Insurance,Expense,Exempt,Insurance premiums
+6400,Repairs and Maintenance,Expense,HST 13%,Service calls
+6410,Repairs and Maintenance - Supplies,Expense,HST 13%,Hardware and supplies
+6500,Office Supplies,Expense,HST 13%,Paper and supplies
+6510,Telephone and Internet,Expense,HST 13%,Telecom
+6600,Utilities,Expense,HST 13%,Gas and electricity
+6700,Rent,Expense,Exempt,Commercial rent
+6800,Equipment Lease,Expense,HST 13%,Lease payments
+6900,Payroll Expense,Expense,Exempt,Wages
+7000,Interest Expense,Expense,Exempt,Interest charges
+7100,Meals and Entertainment,Expense,HST 50%,Meals (50% ITC)
+7200,Miscellaneous Expense,Expense,HST 13%,Use only when no other account fits

@@ -12,3 +12,10 @@ wheels/
 # Tool output and IDE files
 output/
 .idea/
+
+# Env variables
+.env
+
+# Local AI memory md files
+PLAN.md
+ALIREADTHIS.md
