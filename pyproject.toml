@@ -1,17 +1,22 @@
 [project]
 name = "riipen-bookkeeping"
 version = "0.1.0"
-description = "Turn bank and credit card statement PDFs (including scans) into clean, reconciled transaction rows."
+description = "Capture bookkeeping documents into clean rows, and suggest account and HST coding with an AI agent."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "httpx>=0.29.0",
     "pdfplumber>=0.11.10",
     "pillow>=13.0.0",
-    "pytesseract>=0.3.13",
+    "pydantic-ai-slim[openrouter]>=2.80",
+    "python-dotenv>=1.2.4",
+    "rapidfuzz>=3.14.7",
 ]
 
 [project.scripts]
 bookkeeping = "bookkeeping.cli:main"
+agent = "bookkeeping.agent.run:main"
+agent-eval = "bookkeeping.agent.evaluate:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -27,3 +32,5 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["live: calls the OpenRouter API and costs a few cents (run with: pytest -m live)"]
+addopts = "-m 'not live'"

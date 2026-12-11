@@ -9,8 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
-# Tool output and IDE files
+# Tool output, OCR cache and IDE files
 output/
+.cache/
 .idea/
 
 # Env variables

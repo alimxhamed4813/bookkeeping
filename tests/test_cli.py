@@ -10,7 +10,7 @@ import pytest
 
 from bookkeeping import pipeline
 from bookkeeping.cli import main
-from bookkeeping.pdf_lines import OcrUnavailableError
+from bookkeeping.ocr import OcrUnavailableError
 from helpers import Page, chequing_header, chequing_row
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -42,8 +42,8 @@ def test_runs_as_a_command(statement):
 def test_default_output_is_next_to_the_pdf(statement):
     assert main([str(statement)]) == 0
     out = statement.with_suffix(".csv")
-    assert rows(out)[0] == ["Date", "Description", "Withdrawals ($)", "Deposits ($)", "Balance ($)"]
-    assert len(rows(out)) == 23  # header + opening + 20 transactions + closing
+    assert rows(out)[0] == ["Date", "Description", "Amount"]
+    assert len(rows(out)) == 21  # header + 20 transactions
 
 
 def test_output_flag_overrides_location_and_creates_folders(statement, tmp_path):
@@ -55,7 +55,7 @@ def test_output_flag_overrides_location_and_creates_folders(statement, tmp_path)
 
 def test_reports_rows_written(statement, capsys):
     main([str(statement)])
-    assert "22 rows" in capsys.readouterr().out
+    assert "20 rows" in capsys.readouterr().out
 
 
 def test_missing_file(tmp_path, capsys):
@@ -79,13 +79,13 @@ def test_pdf_without_a_table(statement, monkeypatch, capsys):
     assert not statement.with_suffix(".csv").exists()
 
 
-def test_scan_without_tesseract_gives_install_hint(statement, monkeypatch, capsys):
+def test_scan_without_api_key_explains_what_to_do(statement, monkeypatch, capsys):
     def no_ocr(path):
-        raise OcrUnavailableError("needs OCR, but Tesseract was not found")
+        raise OcrUnavailableError("needs OCR, but OPENROUTER_API_KEY is not set")
 
     monkeypatch.setattr(pipeline, "read_lines", no_ocr)
     assert main([str(statement)]) == 1
-    assert "tesseract" in capsys.readouterr().err.lower()
+    assert "openrouter_api_key" in capsys.readouterr().err.lower()
 
 
 def test_table_that_does_not_add_up_still_writes_csv_but_warns(statement, monkeypatch, capsys):
@@ -97,7 +97,7 @@ def test_table_that_does_not_add_up_still_writes_csv_but_warns(statement, monkey
     chequing_row(page, "Jan 31", "Closing balance", balance="1,120.00")
     monkeypatch.setattr(pipeline, "read_lines", lambda path: (page.lines, False))
 
-    assert main([str(statement)]) == 2
+    assert main([str(statement), "--format", "table"]) == 2
     assert "warning" in capsys.readouterr().err.lower()
     assert len(rows(statement.with_suffix(".csv"))) == 5
 

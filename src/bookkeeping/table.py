@@ -151,3 +151,51 @@ def extract_table(lines: list[Line]) -> Table:
     if not table.rows:
         raise NoTableFoundError(f"No transaction table found: the header {table.header} has no rows under it.")
     return table
+
+
+def _markdown_cells(line: str) -> list[str] | None:
+    line = line.strip()
+    if not line.startswith("|"):
+        return None
+    return [cell.strip() for cell in line.strip("|").split("|")]
+
+
+def table_from_markdown(text: str) -> Table:
+    """Rebuild the transaction table from OCR output, which writes tables as markdown.
+
+    The first markdown table whose header names at least three known columns is the
+    transaction table. A repeated header (next page) is skipped. A row with no date and no
+    amount is a wrapped description line and is added to the row above it.
+    """
+    table: Table | None = None
+    money_cols: list[int] = []
+    for line in text.splitlines():
+        cells = _markdown_cells(line)
+        if cells is None or all(re.fullmatch(r":?-{3,}:?", c) for c in cells if c):
+            continue
+        tokens = [t.lower().strip("():$") for c in cells for t in c.split()]
+        is_header = sum(t in TEXT_HEADER_WORDS or t in MONEY_HEADER_WORDS for t in tokens) >= MIN_HEADER_WORDS
+        if is_header:
+            if table is None:
+                table = Table(header=cells)
+                money_cols = [
+                    i for i, name in enumerate(cells)
+                    if any(t.lower().strip("():$") in MONEY_HEADER_WORDS for t in name.split())
+                ]
+            continue
+        if table is None or IGNORE_RE.search(" ".join(cells)):
+            continue
+        cells = (cells + [""] * len(table.header))[: len(table.header)]
+        has_money = any(parse_amount(cells[i].removesuffix("CR").strip() or "x") is not None for i in money_cols)
+        if has_money or is_date(cells[0]):
+            table.rows.append(cells)
+        elif table.rows and any(cells):
+            index = len(table.rows) - 1
+            text_cols = [i for i in range(len(cells)) if i not in money_cols]
+            desc = next((i for i in text_cols if DESCRIPTION_HEADER_RE.search(table.header[i])), text_cols[-1])
+            extra = " ".join(c for c in cells if c)
+            table.rows[index][desc] = f"{table.rows[index][desc]} {extra}".strip()
+            table.details[index] = f"{table.details.get(index, '')} {extra}".strip()
+    if table is None or not table.rows:
+        raise NoTableFoundError("No transaction table found in the OCR text.")
+    return table

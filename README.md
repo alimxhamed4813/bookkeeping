@@ -1,44 +1,52 @@
 # riipen-bookkeeping
 
-Turns bookkeeping documents into clean CSV rows, the way tools like Hubdoc and Dext do.
+Turns bookkeeping documents into clean CSV rows, the way tools like Hubdoc and Dext do, then
+suggests how to record each item in the books.
 
 | Part | What it covers | Command |
 |---|---|---|
 | [Starter task](#starter-task-bank-and-credit-card-statements) | Bank and credit card statement PDFs, including scans | `uv run bookkeeping statement.pdf` |
 | [Part 1](#part-1-cheques-and-receipts) | Handwritten cheques and printed receipts, with duplicate detection | `uv run capture.py cheque FOLDER` |
+| [Part 2](#part-2-the-coding-agent) | An agent that suggests the account and HST treatment for every item, matches receipts to statement lines, and flags what needs review | `uv run agent --client part_two_materials ...` |
 
-To run every test in the project:
+## Setup
+
+1. Install [uv](https://docs.astral.sh/uv/). It installs the Python packages on the first run.
+2. Put an [OpenRouter](https://openrouter.ai) API key in a file called `.env` in the project folder:
+
+   ```
+   OPENROUTER_API_KEY=sk-or-...
+   ```
+
+   `.env` is in `.gitignore`, so the key is never committed. Two things use it:
+   - **OCR** of scanned statements, receipts and cheques: Mistral OCR reads the page, and
+     DeepSeek V4.1 Flash turns the text into fields. About $0.002 per page.
+   - **The Part 2 agent**: DeepSeek V4.1 Flash, with the provider pinned to CoreWeave at
+     $0.13 / $0.59 per million input / output tokens.
+
+   Text-based statement PDFs don't need the key.
+
+OCR results are cached in `.cache/ocr/`, keyed by each file's contents and the exact request.
+Re-running on the same documents is free and gives the same answer. To force fresh OCR, delete
+the folder or set `BOOKKEEPING_OCR_CACHE=0`.
+
+To run the tests (no network or cost, except OCR of samples that aren't cached yet):
 
 ```bash
 uv run pytest
 ```
 
-## Starter task: bank and credit card statements
-
-Converts the transaction table in a bank or credit card statement PDF into a CSV file. It also
-works on scanned statements, using OCR.
-
-The CSV is a faithful copy of the statement's table:
-
-- The columns are the table's own column headers.
-- Every row the table prints is included, the opening and closing balance rows too.
-- Values are written exactly as printed.
-
-Before the file is written, the tool checks that the rows add up to the statement's balances.
-
-The sample statements are in [`examples/`](examples/).
-
-### Setup
-
-You need [uv](https://docs.astral.sh/uv/) and, for scanned PDFs, the free
-[Tesseract](https://github.com/tesseract-ocr/tesseract) OCR program:
+The live agent test calls the model and costs about $0.03:
 
 ```bash
-brew install tesseract          # macOS
-sudo apt install tesseract-ocr  # Ubuntu/Debian
+uv run pytest -m live
 ```
 
-uv installs the Python dependencies (`pdfplumber`, `pytesseract`, `pytest`) on the first run.
+## Starter task: bank and credit card statements
+
+Converts the transaction table in a bank or credit card statement PDF into a CSV. Scanned
+statements are read with OCR. Before the file is written, the tool checks that the rows add up to
+the statement's balances. The sample statements are in [`examples/`](examples/).
 
 ### Usage
 
@@ -55,38 +63,23 @@ uv run bookkeeping path/to/statement.pdf -o output/statement.csv
 For example:
 
 ```bash
-uv run bookkeeping "examples/Sample Statement 1 - Maple Northern Bank chequing.pdf"
+uv run bookkeeping "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf"
 ```
 
 ```
-Wrote 22 rows to examples/Sample Statement 1 - Maple Northern Bank chequing.csv
+Wrote 18 rows to examples/Sample Statement 2 - Lakeshore Trust business credit card.csv
 Totals check out: every balance on the statement matches the rows.
 ```
 
 | Exit code | Meaning |
 |---|---|
 | `0` | The CSV was written and the totals check out (or the statement has no balances to check). |
-| `1` | No CSV was written: the file is missing or isn't a readable PDF, no table was found, or OCR is needed but Tesseract isn't installed. |
+| `1` | No CSV was written: the file is missing or isn't a readable PDF, no table was found, or OCR is needed but `OPENROUTER_API_KEY` isn't set. |
 | `2` | The CSV was written, but the rows don't add up to the statement's balances. The warnings say which rows. |
 
-### How this differs from the Week 1 brief
+### Output formats
 
-By default, the CSV is a faithful copy of the statement's table, which is not the format the
-Week 1 brief asked for. The amounts are the same; only the layout differs:
-
-| Week 1 brief | Default output |
-|---|---|
-| Three columns: `Date, Description, Amount` | The statement's own columns, e.g. `Date, Description, Withdrawals ($), Deposits ($), Balance ($)` |
-| Date as `DD/MM/YYYY` on every row | Dates as the bank prints them (`Dec 16`, `SEP 06`, `2026-08-04`), some without a year |
-| One amount: money in positive, money out negative | Separate withdrawal and deposit (debit and credit) columns, unsigned; card credits marked `CR` |
-| Credit card: use the transaction date | Both the transaction and posted dates |
-| Transactions only | Opening, closing and balance-forward rows included |
-
-To get the brief's format, add `--format brief`:
-
-```bash
-uv run bookkeeping "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" --format brief
-```
+**The default is the Week 1 brief's format:**
 
 ```csv
 Date,Description,Amount
@@ -95,127 +88,80 @@ Date,Description,Amount
 15/09/2026,RETURN - PACKAGING PLUS INC,32.50
 ```
 
-- **Dates:** a date printed without a year takes its year from the statement period, so on a
-  Dec 2025–Jan 2026 statement `Dec 16` becomes `16/12/2025` and `Jan 02` becomes `02/01/2026`.
+- **Dates** are `DD/MM/YYYY`. A date printed without a year takes its year from the statement
+  period, so on a Dec 2025–Jan 2026 statement `Dec 16` becomes `16/12/2025` and `Jan 02` becomes
+  `02/01/2026`.
+- **Amounts:** money in is positive, money out is negative. On credit cards, purchases and fees
+  are negative, and payments and returns (`CR`) are positive. The transaction date is used, not the
+  posted date.
+- **Transactions only:** opening, closing and balance-forward rows are left out.
 - **Description:** the transaction's main line only. A wrapped second line, such as a city or
   `USD 49.99 @ 1.371874`, is left out.
-- **Balance check:** the opening + transactions = closing check runs in both formats.
 
-The expected brief-format files for the three samples are in
-[`tests/expected_brief/`](tests/expected_brief/). The default stays the faithful table until Go Fig
-confirms which format they want.
+The expected files for the three samples are in [`tests/expected_brief/`](tests/expected_brief/).
 
-### What the output looks like
+**`--format table`** writes a faithful copy of the statement's table instead. This was the default
+for the Week 1 hand-in, and differs from the brief as follows:
 
-The CSV columns are whatever the statement's table uses. The expected outputs for the three
-samples are in [`tests/expected/`](tests/expected/). Their headers and first rows:
+| Week 1 brief (now the default) | `--format table` |
+|---|---|
+| Three columns: `Date, Description, Amount` | The statement's own columns, e.g. `Date, Description, Withdrawals ($), Deposits ($), Balance ($)` |
+| Date as `DD/MM/YYYY` on every row | Dates as the bank prints them (`Dec 16`, `SEP 06`, `2026-08-04`), some without a year |
+| One amount: money in positive, money out negative | Separate withdrawal and deposit (debit and credit) columns, unsigned; card credits marked `CR` |
+| Credit card: use the transaction date | Both the transaction and posted dates |
+| Transactions only | Opening, closing and balance-forward rows included, and wrapped lines joined to the description |
 
-**Maple Northern Bank, chequing**
-```csv
-Date,Description,Withdrawals ($),Deposits ($),Balance ($)
-Dec 15,Opening balance,,,"4,210.66"
-Dec 16,E-TRANSFER RECEIVED - M. OKAFOR,,"1,450.00","5,660.66"
-Dec 16,POS PURCHASE - HOME SUPPLY CENTRE #214,312.47,,"5,348.19"
-```
-
-**Lakeshore Trust, business credit card (2 pages)**
-```csv
-TRANS,POSTED,ACTIVITY DESCRIPTION,AMOUNT ($)
-,,PREVIOUS STATEMENT BALANCE,"3,488.21"
-SEP 06,SEP 08,FLOURWORKS SUPPLY CO MISSISSAUGA ON,842.60
-SEP 09,SEP 10,PAYMENT - THANK YOU,"1,500.00 CR"
-SEP 10,SEP 11,CLOUD BAKERY POS SUBSCRIPTION USD 49.99 @ 1.371874,68.58
-```
-
-**Prairie Community Credit Union, chequing (scanned)**
-```csv
-DATE,TRANSACTION,DEBIT,CREDIT,BALANCE
-2026-08-01,BALANCE FORWARD,,,"5,302.18"
-2026-08-04,DEPOSIT,,"2,450.00","7,752.18"
-2026-08-04,CHQ#2041,780.00,,"6,972.18"
-```
-
-A few rules apply to every statement:
-
-- **Text is copied as printed.** Dates, amounts and the `CR` marker for credits appear as the
-  statement shows them. Amounts with thousands separators are quoted, as CSV requires.
-- **Wrapped descriptions are joined.** Some rows have an indented second line, such as a city or
-  the foreign-currency detail. That line is added to the end of the row's description.
-- **Balance rows are kept.** "Opening balance", "PREVIOUS STATEMENT BALANCE", "BALANCE FORWARD",
-  "Closing balance", "NEW BALANCE" and "CLOSING BALANCE" are rows like any other. When the
-  statement prints no date for them, the date cell is empty.
-- **Page furniture is skipped.** Page headers, "Continued on next page", "Page 2 of 2", the table
-  header repeated on page 2, and footers don't become rows.
+The expected table-format files are in [`tests/expected/`](tests/expected/).
 
 ### How it works
 
-1. **Read the page** ([`pdf_lines.py`](src/bookkeeping/pdf_lines.py)). PDFs with a text layer
-   are read directly with `pdfplumber`. Pages without one (scans) are rendered at 300 dpi in
-   grayscale and read with Tesseract. Either way, the result is lines of words, each with its position on the page.
+1. **Read the page.**
+   - PDFs with a text layer are read directly with `pdfplumber`
+     ([`pdf_lines.py`](src/bookkeeping/pdf_lines.py)), as lines of words, each with its position.
+   - Scans have no text layer, so they go to Mistral OCR through OpenRouter
+     ([`ocr.py`](src/bookkeeping/ocr.py)), which returns the table as markdown.
 2. **Rebuild the table** ([`table.py`](src/bookkeeping/table.py)). The header row is the first
    line that names at least three known columns (Date, Description, Withdrawals, Debit, Credit,
-   Balance, Amount, and so on). Header words that are close together form one column name,
-   e.g. `Withdrawals ($)`. Words below the header are placed into columns by their position:
-   - Amounts are right-aligned, so each amount goes to the money column whose header ends nearest to where the amount ends.
-   - Text is left-aligned, so it goes to the column it starts under.
+   Balance, Amount, and so on).
+   - **Text layer:** words below the header are placed into columns by position. Amounts are
+     right-aligned under their header; text starts under its column.
+   - **OCR:** the markdown table's cells are used directly.
 
-   This means no bank-specific templates are needed: all three samples use the same code.
+   Either way, no bank-specific templates are needed: all three samples use the same code.
 3. **Check the totals** ([`validate.py`](src/bookkeeping/validate.py)).
    - On running-balance statements, every row must satisfy: previous balance − money out + money in = printed balance.
    - On credit cards: previous balance + charges − credits = new balance.
    - If a row's amount disagrees with its balance, but the balances on both sides of it agree with
-     each other, the amount was misread (typically by OCR). The tool corrects the cell and prints a
-     warning asking you to check that row. An amount in the wrong column is moved to the right one.
+     each other, the amount was misread. The tool corrects the cell and prints a warning.
      Anything that can't be explained is reported, and the exit code is 2.
-4. **Write the CSV** ([`pipeline.py`](src/bookkeeping/pipeline.py)) and print a summary ([`cli.py`](src/bookkeeping/cli.py)).
+4. **Convert and write** ([`normalize.py`](src/bookkeeping/normalize.py),
+   [`pipeline.py`](src/bookkeeping/pipeline.py)), and print a summary ([`cli.py`](src/bookkeeping/cli.py)).
 
 ### Tests
 
-```bash
-uv run pytest --ignore=tests/test_part_one.py
-```
+The starter task has 103 tests:
 
-The starter task has 99 tests:
-
-- **Expected output** ([`tests/test_sample_statements.py`](tests/test_sample_statements.py)).
-  Each sample PDF is run through the CLI, the same way a user would run it. The output must
-  match the hand-written CSV in [`tests/expected/`](tests/expected/) exactly: the header, every
-  row and the row count.
-- **Brief format** ([`tests/test_brief_format.py`](tests/test_brief_format.py)). The same, for
-  `--format brief` against [`tests/expected_brief/`](tests/expected_brief/). It also checks that
-  each expected file ties to its statement's opening and closing balances, and covers the
-  conversion rules: signs, card credits, years from the statement period, and dropped balance rows.
-- **Integrity** ([`tests/integrity.py`](tests/integrity.py)). An independent checker that doesn't
-  use the pipeline's code. It verifies the arithmetic (every running balance, and the card totals)
-  and the structure (cell counts, date formats, no page furniture, no repeated header). It runs
-  on the real output, and on the expected CSVs too, to catch typos in the expected files.
-- **Table rebuilding** ([`tests/test_table.py`](tests/test_table.py)). Synthetic pages cover
-  header grouping, column placement, wrapped descriptions, `CR` markers, amounts inside
-  descriptions, multi-page tables, and skipping page furniture.
-- **Validation** ([`tests/test_validate.py`](tests/test_validate.py)). Covers OCR misread
-  correction, an amount in the wrong column, unexplainable mismatches, a wrong closing balance,
-  card totals, and tables with no balances.
-- **CLI** ([`tests/test_cli.py`](tests/test_cli.py)). Runs as a real subprocess. Covers the
-  default output location, `-o`, missing and non-PDF files, a PDF with no table, missing
-  Tesseract, and the exit codes.
-- **Parsing** ([`tests/test_parsing.py`](tests/test_parsing.py)). Amount and date recognition, including OCR quirks.
+- **Expected output** ([`tests/test_brief_format.py`](tests/test_brief_format.py),
+  [`tests/test_sample_statements.py`](tests/test_sample_statements.py)). Each sample PDF is run
+  through the CLI, the same way a user would run it, in both formats. The output must match the
+  hand-written CSVs exactly.
+- **Integrity** ([`tests/integrity.py`](tests/integrity.py)). An independent arithmetic and
+  structure checker. It runs on the real output and on the expected CSVs too, to catch typos in
+  the expected files. Each expected brief file must also tie to its statement's balances.
+- **Table rebuilding** ([`tests/test_table.py`](tests/test_table.py)). Synthetic pages and synthetic
+  OCR markdown cover header grouping, column placement, wrapped descriptions, `CR` markers,
+  multi-page tables, and skipping page furniture.
+- **Validation** ([`tests/test_validate.py`](tests/test_validate.py)). Covers misread correction,
+  an amount in the wrong column, unexplainable mismatches and card totals.
+- **CLI and parsing** ([`tests/test_cli.py`](tests/test_cli.py),
+  [`tests/test_parsing.py`](tests/test_parsing.py)). Covers output locations, error cases, exit
+  codes, and amount and date recognition.
 
 ## Part 1: cheques and receipts
 
 [`capture.py`](capture.py) reads a folder of cheques or receipts, writes one clean row per
-document to a CSV, and lists any duplicates in a second CSV.
-
-### Dependencies
-
-| Dependency | Needed for | Install |
-|---|---|---|
-| [uv](https://docs.astral.sh/uv/) | Running the script; it installs the Python packages (`pdfplumber`, `pytesseract`, `pillow`) on the first run | See the uv site |
-| [Tesseract](https://github.com/tesseract-ocr/tesseract) | Reading printed text: receipts, and the bank name and address on cheques | `brew install tesseract` (macOS) or `sudo apt install tesseract-ocr` (Ubuntu) |
-| [Ollama](https://ollama.com) with the `qwen2.5vl:7b` model (6 GB) | Reading the handwriting on cheques. Free, and runs on your own computer. Not needed for receipts | Install Ollama, then run the command below |
-
-```bash
-ollama pull qwen2.5vl:7b
-```
+document to a CSV, and lists any duplicates in a second CSV. It needs the `OPENROUTER_API_KEY`
+from [Setup](#setup).
 
 ### How to run
 
@@ -233,7 +179,25 @@ The arguments are:
 2. **Location**: one file, or a folder of files (PDF, PNG or JPG).
 3. **`-o` / `--output-dir`** (optional): the folder for the CSVs. The default is `output/`.
 
-Cheques take about 6 seconds each on an Apple M2; receipts are near-instant.
+On the samples, uncached:
+
+| Documents | Time | Cost |
+|---|---|---|
+| 16 receipts | about 11 seconds | $0.036 |
+| 10 cheques | about 20 seconds | $0.038 |
+
+The script prints its OCR cost at the end.
+
+### How documents are read
+
+Each document goes to OpenRouter. Mistral OCR reads the page, and DeepSeek V4.1 Flash fills in the
+fields as JSON.
+
+- **Receipts:** a PNG is converted to a one-page PDF first, because Mistral OCR runs on PDFs.
+- **Cheques:** Mistral OCR reads the printed text and most of the handwriting, but it skips the
+  handwritten cheque number. A second, image-only request reads that number.
+- **Neutral filename:** each document is sent as `document.pdf`. With the real filename
+  (`Cheque_1002.pdf`), the model read the cheque number from the name instead of the page.
 
 ### What it writes
 
@@ -256,9 +220,10 @@ receipt_number,vendor,location,date,item_1,item_1_amount,item_2,item_2_amount,su
 R01,FLOURWORKS SUPPLY CO,"Mississauga, ON",2026-09-06,Bread flour 25kg,447.40,Yeast and bakery sundries,298.26,745.66,HST 13%,96.94,842.60,Visa ending 0000 (approved),
 ```
 
-Values are cleaned up: dates are written as `YYYY-MM-DD` and amounts as plain numbers such as
-`1250.00`. Names and memos are kept as written, without trailing punctuation. An unpaid invoice has
-an empty `paid_by` and its wording in `note` (for example, `INVOICE - amount due in 30 days`).
+Values are cleaned up:
+- Dates are written as `YYYY-MM-DD` and amounts as plain numbers such as `1250.00`.
+- Names and memos are kept as written, without trailing punctuation.
+- An unpaid invoice has an empty `paid_by` and its wording in `note` (e.g. `INVOICE - amount due in 30 days`).
 
 **The duplicates files** have one row per duplicate, naming the earlier document it repeats:
 
@@ -278,10 +243,10 @@ The script prints a warning whenever one of these checks fails or changes a valu
 
 - **Receipts**: the line items must add up to the subtotal, and subtotal + tax must equal the total.
 - **Cheque amounts**: the amount is read twice, from the figures box and from the amount in words.
-  If the two disagree, the script says so.
-- **Cheque years**: the model sometimes misreads a handwritten year (for example, `26` as `20`). A
-  date more than a year away from the rest of the batch is given the nearest plausible year. On the
-  samples, this corrects cheques 1002 and 1008.
+  If the two disagree, the script says so. When only the cents differ, it keeps the figures.
+- **Cheque years**: OCR sometimes misreads a handwritten year (`26` as `2008` or `76`). A date more
+  than a year away from the rest of the batch is given the nearest plausible year. On the
+  samples, this corrects cheques 1008 and 1010.
 
 ### Tests
 
@@ -290,16 +255,157 @@ uv run pytest tests/test_part_one.py
 ```
 
 The tests run `capture.py` on the sample folders and compare its CSVs with the hand-written ones in
-[`tests/expected_outputs/`](tests/expected_outputs/). They are skipped if Tesseract or Ollama is missing.
+[`tests/expected_outputs/`](tests/expected_outputs/).
 
 - **Receipts**: all 16 rows and both duplicate pairs match.
-- **Cheques**: 7 of the 10 rows match exactly. The other 3 each have one handwritten field the
-  model misreads. The expected CSV holds the correct text, so those rows are marked as known failures:
+- **Cheques**: 7 of the 10 rows match exactly. Dates, amounts, cheque numbers and bank details are
+  correct on all 10. The other 3 each have one handwritten field that is misread, and are marked
+  as known failures:
 
 | Cheque | Field | Written | Read as |
 |---|---|---|---|
-| 1003 | memo | Supplies Invoice 4471 | Supplies hvoie 4471 |
-| 1007 | payee | Ridgeway Printing Inc | Ridgeway Painting |
+| 1002 | payee | Bayview Equipment Rental Ltd | Bay View Equipment Rental Ltd |
+| 1007 | payee | Ridgeway Printing Inc | Ridgeway Printing Co (on some runs) |
 | 1008 | memo | PPE Stock | PDE Stack |
 
-Dates, amounts, cheque numbers and bank details are correct on all 10 cheques.
+Mistral OCR itself isn't fully repeatable: two reads of the same cheque 1007 gave "Inc" and
+"Co". The cache pins the first reading, so the tests are repeatable.
+
+## Part 2: the coding agent
+
+For every item, the agent suggests:
+- the account and HST treatment;
+- whether it's an expense (paid), a bill (unpaid), a refund, a transfer between the client's own
+  accounts, and so on.
+
+It also matches receipts to statement lines, sets duplicates aside, and explains each suggestion.
+Anything it is unsure about is flagged for review. The client is Pinecrest Bakery Inc (invented),
+whose chart of accounts and vendor history are in [`part_two_materials/`](part_two_materials/).
+
+### How to run
+
+```bash
+uv run agent --client part_two_materials \
+  --statements "examples/Sample Statement 1 - Maple Northern Bank chequing.pdf" \
+               "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" \
+  --receipts part_one_examples/part_one_reciepts \
+  --cheques part_one_examples/part_one_cheques
+```
+
+```
+Coding 51 items for Pinecrest Bakery Inc with deepseek/deepseek-v4.1-flash (coreweave) ...
+Coded 51 items in 44s for $0.0235 (18 ready to post, 33 need review).
+```
+
+| Option | Meaning |
+|---|---|
+| `--client` | Folder with the `... Chart of Accounts.csv` and `... Vendor History.csv` files. The client's name comes from the file names. |
+| `--statements` | Statement PDFs, or folders of them. A card statement posts to the chart's Credit Card account, a bank statement to its Bank account. |
+| `--receipts`, `--cheques` | A folder of documents (Part 1's `capture.py` runs on it first), or a `receipts.csv` / `cheques.csv` from an earlier capture. |
+| `-o` | Output folder. Default: `output/part2`. |
+| `--reasoning` | The model's reasoning effort: `none`, `minimal`, `low` (default), `medium`, `high`. |
+| `--max-cost` | Stop coding new items once a run has spent this many USD. Default: 0.50. |
+
+Statement 3 is left out of the example because it belongs to a different business and matches none of Pinecrest's documents.
+
+### What it writes (in `output/part2/`)
+
+- **`entries.csv`**: one row per item.
+  - `sources`, e.g. `R01 + 1010-01`, a receipt matched to the first line of the card statement.
+  - `treatment`, `account`, `tax_code`.
+  - `amount`, `hst` (claimable) and `net`, signed: money out is negative.
+  - `bank_account`: the account the money moved through. A bill uses 2000 Accounts Payable.
+  - `confidence`, `needs_review`, `flags`, `explanation`.
+- **`review.csv`**: the items a person must look at, each with its reasons. Items that only need
+  a receipt from the client come last.
+- **`run_report.json`**: model, provider, prompt version, flags by type, total cost and cost per
+  item, time per item, and tokens.
+- **`traces.jsonl`**: every message and tool call per item, for checking why the agent decided what it did.
+
+### How it works
+
+Code does everything that has one right answer. The model only makes the judgment calls.
+
+1. **Build items** ([`match.py`](src/bookkeeping/agent/match.py)). Statements are read in the
+   brief format; receipts and cheques come from Part 1.
+   - Duplicates are set aside, so they can't use up a statement line.
+   - A receipt is matched to a statement line when all of these hold:
+     - the amounts are exactly equal;
+     - the line is dated within 3 days before to 7 days after the receipt;
+     - the vendor names are similar (fuzzy, so `PARKING - GREEN P #4421` matches `GREEN P`);
+     - the payment method agrees: "Visa" looks on the card statement, "Debit" on the bank statement.
+   - A matched pair becomes one item. Each leftover statement line is an item of its own.
+2. **The agent** ([`coding_agent.py`](src/bookkeeping/agent/coding_agent.py), prompt in
+   [`prompts/coding_v1.md`](src/bookkeeping/agent/prompts/coding_v1.md)) is one PydanticAI run
+   per item.
+   - It sees the item's documents, how it was paid, and the closest vendors from the history.
+   - It has two lookup tools: `find_vendor` and `search_payments`.
+   - It answers with a treatment, account, tax code, confidence, concerns and an explanation.
+   - A validator sends back answers that break the rules, with the reason: an account not in
+     the chart, an expense posted to a bank account, a transfer charged HST, or 7200
+     Miscellaneous with no reason given.
+3. **Amounts, flags and the confidence gate** ([`rules.py`](src/bookkeeping/agent/rules.py)).
+   - HST comes from the receipt's tax line when there is one, and is otherwise estimated as 13/113
+     of the total. For meals, half of the HST is claimable.
+   - The flags are below. Any `review` flag caps the confidence at low.
+   - The agent can lower confidence but never raise it.
+   - An item is ready to post only if it has no `review` flag and the agent is highly confident.
+
+| Flag | Severity | When |
+|---|---|---|
+| `DUPLICATE` | review | Same document as an earlier one; not posted |
+| `SIGN_MISMATCH` | review | The receipt reads like a purchase, but its statement line is money returned |
+| `AMBIGUOUS_MATCH`, `PAYMENT_NOT_FOUND` | review | Several lines fit a receipt, or a paid receipt has no line on a statement that covers its date |
+| `ENTITY_MISMATCH` | review | The statement is in another business's name |
+| `NEW_VENDOR`, `HISTORY_CONFLICT`, `MISC_ACCOUNT` | review | Vendor not in the history; agent disagrees with the history; coded to 7200 |
+| `ARITHMETIC` | review | The receipt's lines don't add up |
+| `AGENT_CONCERN` | review | The agent raised a concern and is not highly confident |
+| `RECEIPT_MISSING` | documents | HST is claimed with no receipt or bill: ask the client for it |
+| `AGENT_NOTE` | note | A concern from a highly confident agent; shown, but doesn't hold the item back |
+
+### Results on the samples
+
+The answer key, [`tests/expected_part2/entries.csv`](tests/expected_part2/entries.csv), has 51
+items, each with a rationale. It is graded with:
+
+```bash
+uv run agent-eval output/part2/entries.csv
+```
+
+What is graded:
+- the coding of every item whose right answer is clear;
+- the flags each item must carry;
+- whether each item that must be reviewed was sent to review.
+
+Items with no clear answer (unknown cheques, deposits) are only graded on being flagged. Passing
+several `entries.csv` files also reports which items changed between runs.
+
+| Run (reasoning) | Coding accuracy | Required flags | Must-review items sent to review | Ready to post, and right | Cost per item | Time per item |
+|---|---|---|---|---|---|---|
+| low, run 1 | 100% | 100% | 100% | 18 of 18 | $0.00054 | 4.2 s |
+| low, run 2 | 100% | 100% | 100% | 18 of 18 | $0.00048 | 3.9 s |
+| low, run 3 | 100% | 100% | 100% | 18 of 18 | $0.00048 | 3.7 s |
+| none | 100% | 100% | 100% | 18 of 18 | $0.00029 | 2.0 s |
+| medium | 100% | 100% | 100% | 18 of 18 | $0.00045 | 3.3 s |
+
+- **Cost:** a full run of 51 items costs $0.014–0.026.
+- **Repeatability:** across the three low-effort runs, 7 items changed their suggested account or
+  tax code. All 7 are unclear items (unknown cheques, deposits, the NSF reversal) that every run
+  sent to review. No ready-to-post item changed.
+- **Caveat:** the sample set is small, so these numbers say the design works, not that the model
+  is right 100% of the time.
+
+### Tests
+
+[`tests/test_agent.py`](tests/test_agent.py) has 17 offline tests. The model is replaced by
+PydanticAI's `FunctionModel`, so they need no network and cost nothing. They cover:
+- loading, vendor matching, building items and matching receipts;
+- duplicates, the sign mismatch and the entity mismatch;
+- HST math, the output validator, the confidence gate and the scorer.
+
+The main test replays the answer key through the whole pipeline, with a stand-in model that
+answers exactly as the key does. The resulting `entries.csv` must score 100%, so everything around
+the model is verified.
+
+[`tests/test_agent_live.py`](tests/test_agent_live.py) runs the real model. It is skipped by
+default; run it with `uv run pytest -m live`.

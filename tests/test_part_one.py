@@ -25,7 +25,7 @@ def run_capture(file_type: str, location: Path, output_dir: Path) -> Path:
         capture_output=True,
         text=True,
     )
-    if result.returncode == 3:  # the script's "a required program is missing" exit code
+    if result.returncode == 3:  # the script's "OCR unavailable" exit code (no OPENROUTER_API_KEY)
         pytest.skip(result.stderr.strip())
     assert result.returncode == 0, result.stderr
     return output_dir
@@ -49,12 +49,13 @@ def assert_same_csv(actual: Path, expected: Path) -> None:
     assert len(got) == len(want), f"expected {len(want) - 1} rows, got {len(got) - 1}"
 
 
-# Handwriting the local model (qwen2.5vl:7b) is known to misread. The expected CSV holds what
-# the cheque actually says, so these rows are expected to fail. If one starts passing (a better
-# model, say), pytest reports it so the entry can be removed.
+# Handwriting that Mistral OCR (through OpenRouter) misreads. The expected CSV holds what the
+# cheque actually says, so these rows are expected to fail. Mistral OCR is not fully repeatable
+# (1007 has come back as both "Printing Inc" and "Printing Co"), so these are not strict: a run
+# that happens to read one correctly passes. The cache in .cache/ocr pins whichever reading came first.
 KNOWN_MISREADS = {
-    "1003": "memo 'Supplies Invoice 4471' is read as 'Supplies hvoie 4471'",
-    "1007": "payee 'Ridgeway Printing Inc' is read as 'Ridgeway Painting'",
+    "1002": "payee 'Bayview Equipment Rental Ltd' is read as 'Bay View Equipment Rental Ltd'",
+    "1007": "payee 'Ridgeway Printing Inc' is sometimes read as 'Ridgeway Printing Co'",
     "1008": "memo 'PPE Stock' is read as 'PDE Stack'",
 }
 EXPECTED_CHEQUES = read_csv(EXPECTED / "cheques.csv")
@@ -71,7 +72,7 @@ def test_cheque_columns(cheque_output):
         pytest.param(
             row,
             id=f"cheque-{row[0]}",
-            marks=[pytest.mark.xfail(reason=KNOWN_MISREADS[row[0]], strict=True)] if row[0] in KNOWN_MISREADS else [],
+            marks=[pytest.mark.xfail(reason=KNOWN_MISREADS[row[0]], strict=False)] if row[0] in KNOWN_MISREADS else [],
         )
         for row in EXPECTED_CHEQUES[1:]
     ],

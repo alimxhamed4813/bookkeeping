@@ -6,7 +6,8 @@ from pathlib import Path
 from .normalize import BRIEF_HEADER, to_brief
 from .parsing import find_period
 from .pdf_lines import read_lines
-from .table import Table, extract_table
+from . import ocr
+from .table import Table, extract_table, table_from_markdown
 from .validate import CheckResult, check_table
 
 
@@ -23,18 +24,32 @@ def write_csv(path: Path, header: list[str], rows: list[list[str]]) -> None:
         writer.writerows(rows)
 
 
-def convert(pdf: Path, output: Path, fmt: str = "table") -> tuple[int, CheckResult]:
+def read_statement(pdf: Path) -> tuple[Table, str, CheckResult]:
+    """Read a statement PDF: its transaction table, its first-page text, and the balance check.
+
+    The balance check may correct OCR misreads in the table, so it always runs before the
+    table is used.
+    """
+    lines, scanned = read_lines(pdf)
+    if scanned:
+        # No text layer: Mistral OCR (through OpenRouter) reads it, tables as markdown.
+        text = ocr.read_document(pdf).text
+        table = table_from_markdown(text)
+    else:
+        text = "\n".join(line.text for line in lines if line.page == 1)
+        table = extract_table(lines)
+    return table, text, check_table(table)
+
+
+def convert(pdf: Path, output: Path, fmt: str = "brief") -> tuple[int, CheckResult]:
     """Write the statement's CSV and return (rows written, balance check result).
 
-    fmt "table" copies the statement's table as printed; "brief" uses the Week 1 brief's
-    Date, Description, Amount layout. The balance check runs on the table either way.
+    fmt "brief" (the default) uses the Week 1 brief's Date, Description, Amount layout;
+    "table" copies the statement's table as printed. The balance check runs on the table either way.
     """
-    lines, _used_ocr = read_lines(pdf)
-    table = extract_table(lines)
-    result = check_table(table)
+    table, text, result = read_statement(pdf)
     if fmt == "brief":
-        period = find_period(" ".join(line.text for line in lines if line.page == 1))
-        rows = to_brief(table, period)
+        rows = to_brief(table, find_period(text))
         write_csv(output, BRIEF_HEADER, rows)
         return len(rows), result
     write_csv(output, table.header, table.rows)

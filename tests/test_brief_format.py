@@ -22,7 +22,7 @@ CHEQUING = "Sample Statement 1 - Maple Northern Bank chequing"
 CREDIT_CARD = "Sample Statement 2 - Lakeshore Trust business credit card"
 SCANNED = "Sample Statement 3 - Prairie Community Credit Union (scanned)"
 
-needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract OCR not installed")
+from conftest import HAS_OCR, needs_ocr
 
 # Opening and closing balances printed on each statement, used to check the expected files themselves.
 # Card balances are amounts owed, so spending (negative amounts) increases them.
@@ -35,7 +35,7 @@ BALANCES = {
 SAMPLES = [
     pytest.param(CHEQUING, id="chequing"),
     pytest.param(CREDIT_CARD, id="credit-card"),
-    pytest.param(SCANNED, id="scanned", marks=needs_tesseract),
+    pytest.param(SCANNED, id="scanned", marks=needs_ocr),
 ]
 
 
@@ -74,7 +74,7 @@ def brief_outputs(tmp_path_factory) -> dict[str, Path]:
     workdir = tmp_path_factory.mktemp("brief")
     results = {}
     for stem in (CHEQUING, CREDIT_CARD, SCANNED):
-        if stem == SCANNED and shutil.which("tesseract") is None:
+        if stem == SCANNED and not HAS_OCR:
             continue
         pdf = workdir / f"{stem}.pdf"
         shutil.copy(EXAMPLES / f"{stem}.pdf", pdf)
@@ -92,13 +92,14 @@ def test_brief_output_matches_expected_csv(brief_outputs, stem):
     assert len(actual) == len(expected)
 
 
-def test_default_format_is_unchanged(tmp_path):
+def test_brief_is_the_default_and_table_is_still_available(tmp_path):
     pdf = tmp_path / "statement.pdf"
     shutil.copy(EXAMPLES / f"{CHEQUING}.pdf", pdf)
     assert main([str(pdf)]) == 0
     default = pdf.with_suffix(".csv").read_bytes()
-    assert main([str(pdf), "--format", "table"]) == 0
+    assert main([str(pdf), "--format", "brief"]) == 0
     assert pdf.with_suffix(".csv").read_bytes() == default
+    assert main([str(pdf), "--format", "table"]) == 0
     assert read_csv(pdf.with_suffix(".csv"))[0][2] == "Withdrawals ($)"
 
 

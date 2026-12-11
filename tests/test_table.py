@@ -118,3 +118,53 @@ def test_number_far_from_any_money_column_stays_in_description():
     chequing_header(page)
     page.add(("Jan 02", 54), ("REFUND OF 12.00 FEE", DESC_X), ("12.00", "right", 479), ("1,012.00", "right", BAL_R))
     assert extract_table(page.lines).rows[0] == ["Jan 02", "REFUND OF 12.00 FEE", "", "12.00", "1,012.00"]
+
+
+# --------------------------------------------------------------------------- OCR output (markdown)
+
+from bookkeeping.table import table_from_markdown  # noqa: E402
+
+MARKDOWN = """# LAKESHORE TRUST
+
+Statement period: Sep 6, 2026 - Oct 5, 2026
+
+|  TRANS | POSTED | ACTIVITY DESCRIPTION | AMOUNT ($)  |
+| --- | --- | --- | --- |
+|   |   | PREVIOUS STATEMENT BALANCE | 3,488.21  |
+|  SEP 06 | SEP 08 | FLOURWORKS SUPPLY CO | 842.60  |
+|   |   | MISSISSAUGA ON |   |
+|  SEP 09 | SEP 10 | PAYMENT - THANK YOU | 1,500.00 CR  |
+
+Continued on next page
+
+|  TRANS | POSTED | ACTIVITY DESCRIPTION | AMOUNT ($)  |
+| --- | --- | --- | --- |
+|  SEP 23 | SEP 24 | PARKING - GREEN P #4421 | 12.00  |
+|   |   | NEW BALANCE | 2,842.81  |
+"""
+
+
+def test_markdown_table_header_rows_and_balance_rows():
+    table = table_from_markdown(MARKDOWN)
+    assert table.header == ["TRANS", "POSTED", "ACTIVITY DESCRIPTION", "AMOUNT ($)"]
+    assert table.rows[0] == ["", "", "PREVIOUS STATEMENT BALANCE", "3,488.21"]
+    assert table.rows[-1] == ["", "", "NEW BALANCE", "2,842.81"]
+
+
+def test_markdown_wrapped_line_joins_the_row_above():
+    table = table_from_markdown(MARKDOWN)
+    assert table.rows[1] == ["SEP 06", "SEP 08", "FLOURWORKS SUPPLY CO MISSISSAUGA ON", "842.60"]
+    assert table.details == {1: "MISSISSAUGA ON"}
+
+
+def test_markdown_repeated_header_on_next_page_is_skipped():
+    table = table_from_markdown(MARKDOWN)
+    assert [r[2] for r in table.rows] == [
+        "PREVIOUS STATEMENT BALANCE", "FLOURWORKS SUPPLY CO MISSISSAUGA ON", "PAYMENT - THANK YOU",
+        "PARKING - GREEN P #4421", "NEW BALANCE",
+    ]
+
+
+def test_markdown_without_a_transaction_table_raises():
+    with pytest.raises(NoTableFoundError):
+        table_from_markdown("# A letter\n\n| Name | Value |\n| --- | --- |\n| a | b |")

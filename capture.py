@@ -8,45 +8,34 @@ Usage:
 LOCATION is one file or a folder of files (PDF, PNG, JPG). Two CSVs are written to the
 output folder: cheques.csv + cheque_duplicates.csv, or receipts.csv + receipt_duplicates.csv.
 
-How documents are read:
-  * Receipts are printed, so they are read with Tesseract OCR.
-  * Cheques are handwritten. The printed bank name and address are read with Tesseract.
-    The handwriting is read by a local vision model served by Ollama (free, offline).
-    The amount is read twice, from the figures box and from the amount written in words,
-    and the two readings are compared.
+How documents are read (see src/bookkeeping/ocr.py): one OpenRouter request per document.
+Mistral OCR reads the page and DeepSeek V4.1 Flash fills in the fields as JSON.
+  * Receipts: the OCR text alone.
+  * Cheques: the OCR text, plus a second, image-only request for the handwritten cheque
+    number, which the OCR engine skips. The amount is read twice, from the figures box and
+    from the amount written in words, and the two readings are compared.
+Results are cached in .cache/ocr/, so re-running on the same files costs nothing.
 
-Exit codes: 0 = CSVs written, 1 = bad input, 3 = Tesseract or Ollama is missing.
+Exit codes: 0 = CSVs written, 1 = bad input, 3 = OCR unavailable (no OPENROUTER_API_KEY, or
+OpenRouter keeps failing).
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import csv
 import difflib
-import io
-import json
-import os
 import re
-import shutil
 import sys
-import urllib.error
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-import pdfplumber
-import pytesseract
-from PIL import Image
+from bookkeeping.ocr import OcrUnavailableError, ledger, read_document
 
 SUPPORTED = {".pdf", ".png", ".jpg", ".jpeg"}
-OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-DEFAULT_MODEL = os.environ.get("CAPTURE_MODEL", "qwen2.5vl:7b")
-
-
-class MissingToolError(RuntimeError):
-    """A program this script depends on (Tesseract, Ollama, or the model) is not available."""
+PARALLEL_REQUESTS = 4
 
 
 def warn(message: str) -> None:
@@ -62,25 +51,6 @@ def find_documents(location: Path) -> list[Path]:
     return [location] if location.suffix.lower() in SUPPORTED else []
 
 
-def load_image(path: Path) -> Image.Image:
-    """Open an image file, or render the first page of a PDF."""
-    if path.suffix.lower() == ".pdf":
-        with pdfplumber.open(path) as pdf:
-            return pdf.pages[0].to_image(resolution=300, antialias=True).original.convert("L")
-    return Image.open(path).convert("L")
-
-
-def ocr_lines(image: Image.Image) -> list[str]:
-    """Printed text on the image, one string per non-empty line."""
-    if shutil.which("tesseract") is None:
-        raise MissingToolError(
-            "Tesseract OCR was not found. Install it (macOS: `brew install tesseract`, "
-            "Ubuntu: `sudo apt install tesseract-ocr`) and try again."
-        )
-    text = pytesseract.image_to_string(image, config="--psm 6")
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
 def money(text: str) -> Decimal | None:
     """'$1,071.09' -> Decimal('1071.09')."""
     match = re.search(r"\d[\d,]*\.\d{2}", text)
@@ -91,57 +61,60 @@ LOOKS_LIKE_DIGIT = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "S": "
 
 # ----------------------------------------------------------------------------- receipts
 
-AMOUNT_AT_END = re.compile(r"^(.*?)\s+\$?\s*(\d[\d,]*\.\d{2})$")
-TAX_LINE = re.compile(r"^(HST|GST|PST|QST|VAT|TAX)\b", re.I)
+RECEIPT_PROMPT = """You are given a receipt or bill: the text an OCR engine read from it. Fill in the fields exactly as printed.
+
+- receipt_number: the number after "Receipt #" (or invoice number), without the "#".
+- vendor: the business name at the top. location: the city line under it.
+- date: as printed.
+- items: every purchased line above the subtotal, each with its description and amount.
+- subtotal, total: as printed.
+- tax_label and tax_amount: the tax line, e.g. "HST 13%" and its amount.
+- paid_by: the text after "Paid by:", or an empty string if there is none.
+- note: any other line about payment or terms (for example an unpaid invoice's due date), or an empty string. Ignore lines saying the document is a sample.
+
+Use an empty string for a field that is not on the document."""
+
+_TEXT = {"type": "string"}
+RECEIPT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "receipt_number": _TEXT, "vendor": _TEXT, "location": _TEXT, "date": _TEXT,
+        "items": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"description": _TEXT, "amount": _TEXT},
+            "required": ["description", "amount"],
+            "additionalProperties": False,
+        }},
+        "subtotal": _TEXT, "tax_label": _TEXT, "tax_amount": _TEXT, "total": _TEXT, "paid_by": _TEXT, "note": _TEXT,
+    },
+    "required": ["receipt_number", "vendor", "location", "date", "items", "subtotal", "tax_label",
+                 "tax_amount", "total", "paid_by", "note"],
+    "additionalProperties": False,
+}
+
+
+def plain_amount(text: str) -> str:
+    value = money(text)
+    return f"{value:.2f}" if value is not None else ""
 
 
 def read_receipt(path: Path) -> dict:
-    image = load_image(path)
-    # Receipt images are small (480 px wide); enlarging them makes the OCR far more accurate.
-    image = image.resize((image.width * 3, image.height * 3), Image.LANCZOS)
-    lines = ocr_lines(image)
-
+    fields = read_document(path, RECEIPT_PROMPT, RECEIPT_SCHEMA).data
+    number = fields["receipt_number"].strip().lstrip("#").strip()
     row = {
-        "receipt_number": "", "vendor": "", "location": "", "date": "", "items": [],
-        "subtotal": "", "tax": "", "tax_amount": "", "total": "", "paid_by": "", "note": "",
+        # OCR confuses 0/O and 5/S; after the leading letter a receipt number is digits.
+        "receipt_number": number[:1] + number[1:].translate(LOOKS_LIKE_DIGIT),
+        "vendor": fields["vendor"].strip(),
+        "location": fields["location"].strip(),
+        "date": fields["date"].strip(),
+        "items": [(item["description"].strip(), plain_amount(item["amount"])) for item in fields["items"]],
+        "subtotal": plain_amount(fields["subtotal"]),
+        "tax": fields["tax_label"].strip(),
+        "tax_amount": plain_amount(fields["tax_amount"]),
+        "total": plain_amount(fields["total"]),
+        "paid_by": fields["paid_by"].strip(),
+        "note": fields["note"].strip(),
     }
-    header_done = False
-    totals_done = False
-    heading: list[str] = []
-    for line in lines:
-        if re.match(r"sample receipt", line.strip("‘'\"“ "), re.I):
-            continue
-        if not header_done:
-            if line.lower().startswith("date"):
-                if m := re.search(r"(\d{4}-\d{2}-\d{2})", line):
-                    row["date"] = m[1]
-                if m := re.search(r"Receipt\s*#\s*(\S+)", line, re.I):
-                    # OCR confuses 0/O and 5/S; after the leading letter a receipt number is digits.
-                    row["receipt_number"] = m[1][0] + m[1][1:].translate(LOOKS_LIKE_DIGIT)
-                header_done = True
-            else:
-                heading.append(line)
-            continue
-
-        amount_match = AMOUNT_AT_END.match(line)
-        if amount_match and not totals_done:
-            label, amount = amount_match[1].strip(), f"{money(amount_match[2]):.2f}"
-            if label.lower() == "subtotal":
-                row["subtotal"] = amount
-            elif TAX_LINE.match(label):
-                row["tax"], row["tax_amount"] = label, amount
-            elif label.lower() == "total":
-                row["total"] = amount
-                totals_done = True
-            else:
-                row["items"].append((label, amount))
-        elif m := re.match(r"paid by:?\s*(.*)", line, re.I):
-            row["paid_by"] = m[1].strip()
-        elif totals_done and not row["note"]:
-            row["note"] = line
-
-    row["vendor"] = heading[0] if heading else ""
-    row["location"] = heading[1] if len(heading) > 1 else ""
     check_receipt(path, row)
     return row
 
@@ -191,58 +164,37 @@ def receipt_duplicates(rows: list[dict]) -> list[list[str]]:
 
 # ----------------------------------------------------------------------------- cheques
 
-CHEQUE_PROMPT = """This is a scan of a handwritten bank cheque. Transcribe the handwritten fields exactly as written.
+CHEQUE_PROMPT = """You are given the text an OCR engine read from a scanned bank cheque. Fill in the fields.
 
-- cheque_number: the number handwritten in the top right corner.
-- date: the handwriting on the DATE line.
-- payee: the name handwritten after "PAY TO THE ORDER OF".
-- amount: the figures handwritten in the box after the $ sign.
-- amount_in_words: the amount handwritten in words on the line that ends with "DOLLARS", including any cents written at the end of that line.
-- memo: the handwriting after "FOR".
+- date: the handwriting on the DATE line, as written.
+- payee: the name after "PAY TO THE ORDER OF".
+- amount: the figures in the $ box, as written.
+- amount_in_words: the amount written in words on the line ending in DOLLARS, including any cents written at its end, as written.
+- memo: the handwriting after FOR.
+- bank: the printed bank name. bank_address: the printed address on one line, with a comma between the street and the city.
 
-Ignore the signature. Use an empty string for a field you cannot read."""
+The OCR engine can misread hurried handwriting: change a word only when it is clearly an OCR error, choosing the reading that makes sense for the payee's business. Use an empty string for a field you cannot read."""
 
-CHEQUE_FIELDS = ["cheque_number", "date", "payee", "amount", "amount_in_words", "memo"]
+# The OCR engine skips the handwritten cheque number, so it is read from the image.
+NUMBER_PROMPT = """This is a scanned bank cheque. What number is handwritten in its top right corner? Use an empty string if there is none."""
 
-def ask_vision_model(image: Image.Image, model: str, prompt: str, fields: list[str]) -> dict:
-    """Send an image to the local Ollama model and return the named fields it transcribed."""
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    payload = {
-        "model": model,
-        "stream": False,
-        "format": {
-            "type": "object",
-            "properties": {name: {"type": "string"} for name in fields},
-            "required": fields,
-        },
-        "options": {"temperature": 0, "seed": 0},  # same image -> same answer
-        "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(buffer.getvalue()).decode()]}],
+CHEQUE_FIELDS = ["date", "payee", "amount", "amount_in_words", "memo", "bank", "bank_address"]
+
+
+def _schema(fields: list[str]) -> dict:
+    return {
+        "type": "object",
+        "properties": {name: _TEXT for name in fields},
+        "required": fields,
+        "additionalProperties": False,
     }
-    request = urllib.request.Request(
-        f"{OLLAMA_URL}/api/chat", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=600) as response:
-            answer = json.load(response)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            raise MissingToolError(
-                f"The Ollama model '{model}' is not installed. Run `ollama pull {model}` and try again."
-            ) from exc
-        raise
-    except urllib.error.URLError as exc:
-        raise MissingToolError(
-            f"Could not reach Ollama at {OLLAMA_URL}, which is needed to read handwriting. "
-            f"Install it from https://ollama.com, start it, and run `ollama pull {model}`."
-        ) from exc
-    return json.loads(answer["message"]["content"])
 
 
-def read_cheque(path: Path, model: str) -> dict:
-    image = load_image(path)
-    bank, address = read_bank_block(image)
-    seen = ask_vision_model(image, model, CHEQUE_PROMPT, CHEQUE_FIELDS)
+def read_cheque(path: Path) -> dict:
+    seen = read_document(path, CHEQUE_PROMPT, _schema(CHEQUE_FIELDS)).data
+    seen["cheque_number"] = read_document(
+        path, NUMBER_PROMPT, _schema(["cheque_number"]), with_image=True, with_ocr=False
+    ).data["cheque_number"]
 
     figures = parse_figures(seen["amount"])
     written = words_to_amount(seen["amount_in_words"])
@@ -252,6 +204,7 @@ def read_cheque(path: Path, model: str) -> dict:
     if cheque_date is None:
         warn(f"{path.name}: could not understand the date {seen['date']!r}; left as written.")
 
+    address = re.sub(r"\s*\n\s*", ", ", seen["bank_address"].strip())
     return {
         "cheque_number": re.sub(r"\D", "", seen["cheque_number"]),
         "date": cheque_date.isoformat() if cheque_date else seen["date"].strip(),
@@ -260,19 +213,9 @@ def read_cheque(path: Path, model: str) -> dict:
         # Once the words have been understood, write them out in one consistent style.
         "amount_in_words": amount_to_words(amount) if written is not None else tidy(seen["amount_in_words"]),
         "memo": tidy(seen["memo"]),
-        "bank": bank,
-        "bank_address": address,
+        "bank": seen["bank"].strip().lstrip("# "),
+        "bank_address": fix_postal_code(re.sub(r",\s*,", ",", address)),
     }
-
-
-def read_bank_block(image: Image.Image) -> tuple[str, str]:
-    """The bank's name and address are printed in the top-left corner of the cheque."""
-    width, height = image.size
-    lines = ocr_lines(image.crop((0, 0, int(width * 0.55), int(height * 0.38))))
-    lines = [line.strip("|[]_ ") for line in lines if re.search(r"[A-Za-z]{3}", line)]
-    if not lines:
-        return "", ""
-    return lines[0], fix_postal_code(", ".join(lines[1:]))
 
 
 def fix_postal_code(address: str) -> str:
@@ -489,7 +432,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("type", choices=["cheque", "receipt"], help="what kind of document LOCATION holds")
     parser.add_argument("location", type=Path, help="a file, or a folder of files (PDF, PNG, JPG)")
     parser.add_argument("-o", "--output-dir", type=Path, default=Path("output"), help="folder for the CSVs (default: output/)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama vision model for cheques (default: {DEFAULT_MODEL})")
     args = parser.parse_args(argv)
 
     if not args.location.exists():
@@ -500,22 +442,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: no PDF, PNG or JPG files found at {args.location}.", file=sys.stderr)
         return 1
 
+    reader = read_receipt if args.type == "receipt" else read_cheque
+    print(f"Reading {len(documents)} {args.type}(s) through OpenRouter (Mistral OCR) ...", flush=True)
     try:
-        if args.type == "receipt":
-            rows = [read_receipt(path) for path in documents]
-            header, table = receipt_table(rows)
-            duplicates = receipt_duplicates(rows)
-        else:
-            rows = []
-            for path in documents:
-                print(f"Reading {path.name} ...", flush=True)
-                rows.append(read_cheque(path, args.model))
-            fix_outlier_years(documents, rows)
-            header, table = CHEQUE_COLUMNS, [[r[c] for c in CHEQUE_COLUMNS] for r in rows]
-            duplicates = cheque_duplicates(rows)
-    except MissingToolError as exc:
+        with ThreadPoolExecutor(max_workers=PARALLEL_REQUESTS) as pool:
+            rows = list(pool.map(reader, documents))
+    except OcrUnavailableError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 3
+    if args.type == "receipt":
+        header, table = receipt_table(rows)
+        duplicates = receipt_duplicates(rows)
+    else:
+        fix_outlier_years(documents, rows)
+        header, table = CHEQUE_COLUMNS, [[r[c] for c in CHEQUE_COLUMNS] for r in rows]
+        duplicates = cheque_duplicates(rows)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     main_csv = args.output_dir / f"{args.type}s.csv"
@@ -524,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     write_csv(duplicates_csv, [f"{args.type}_number", "duplicate_of", "reason"], duplicates)
 
     print(f"Wrote {len(table)} {args.type}s to {main_csv}")
+    print(ledger.summary())
     if duplicates:
         print(f"Found {len(duplicates)} duplicate(s), listed in {duplicates_csv}:")
         for number, original, reason in duplicates:

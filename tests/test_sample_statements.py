@@ -17,12 +17,12 @@ CHEQUING = "Sample Statement 1 - Maple Northern Bank chequing"
 CREDIT_CARD = "Sample Statement 2 - Lakeshore Trust business credit card"
 SCANNED = "Sample Statement 3 - Prairie Community Credit Union (scanned)"
 
-needs_tesseract = pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract OCR not installed")
+from conftest import HAS_OCR, needs_ocr
 
 SAMPLES = [
     pytest.param(CHEQUING, check_running_balance, id="chequing"),
     pytest.param(CREDIT_CARD, check_card_totals, id="credit-card"),
-    pytest.param(SCANNED, check_running_balance, id="scanned", marks=needs_tesseract),
+    pytest.param(SCANNED, check_running_balance, id="scanned", marks=needs_ocr),
 ]
 
 
@@ -38,11 +38,11 @@ def outputs(tmp_path_factory) -> dict[str, Path]:
     workdir = tmp_path_factory.mktemp("statements")
     results = {}
     for stem in (CHEQUING, CREDIT_CARD, SCANNED):
-        if stem == SCANNED and shutil.which("tesseract") is None:
+        if stem == SCANNED and not HAS_OCR:
             continue
         pdf = workdir / f"{stem}.pdf"
         shutil.copy(EXAMPLES / f"{stem}.pdf", pdf)
-        assert main([str(pdf)]) == 0, f"{stem} should convert cleanly"
+        assert main([str(pdf), "--format", "table"]) == 0, f"{stem} should convert cleanly"
         results[stem] = workdir / f"{stem}.csv"  # default output: next to the PDF
     return results
 
@@ -96,5 +96,5 @@ def test_credit_card_rows_from_both_pages(outputs):
 def test_output_is_deterministic(outputs, tmp_path):
     pdf = tmp_path / f"{CHEQUING}.pdf"
     shutil.copy(EXAMPLES / f"{CHEQUING}.pdf", pdf)
-    assert main([str(pdf)]) == 0
+    assert main([str(pdf), "--format", "table"]) == 0
     assert (tmp_path / f"{CHEQUING}.csv").read_bytes() == outputs[CHEQUING].read_bytes()

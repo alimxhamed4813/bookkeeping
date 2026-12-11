@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import pipeline
 from .normalize import BriefFormatError
-from .pdf_lines import OcrUnavailableError
+from .ocr import OcrUnavailableError, ledger
 from .table import NoTableFoundError
 
 
@@ -22,9 +22,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--format",
         choices=["table", "brief"],
-        default="table",
-        help="table (default): the statement's own columns, as printed. "
-        "brief: Date (DD/MM/YYYY), Description, Amount (money in positive), transactions only",
+        default="brief",
+        help="brief (default): Date (DD/MM/YYYY), Description, Amount (money in positive), transactions only. "
+        "table: the statement's own columns, as printed",
     )
     args = parser.parse_args(argv)
 
@@ -49,6 +49,8 @@ def main(argv: list[str] | None = None) -> int:
     for warning in result.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
     print(f"Wrote {row_count} rows to {output}")
+    if ledger.documents:
+        print(ledger.summary())
     if result.reconciles:
         print("Totals check out: every balance on the statement matches the rows.")
     return 2 if result.reconciles is False else 0
