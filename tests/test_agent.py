@@ -21,7 +21,7 @@ from bookkeeping.agent.evaluate import read, score, stability
 from bookkeeping.agent.load import (
     find_client_files, load_chart, load_cheques, load_duplicates, load_receipts, load_statements, load_vendors,
 )
-from bookkeeping.agent.match import build_items, vendor_matches
+from bookkeeping.agent.match import build_items, split_by_holder, vendor_matches
 from bookkeeping.agent.models import Coding, Item, Receipt, ReceiptItem
 from bookkeeping.agent.rules import hst_amounts, make_entry
 from bookkeeping.agent.run import code_items, write_outputs
@@ -29,10 +29,10 @@ from bookkeeping.agent.run import code_items, write_outputs
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = Path(__file__).resolve().parent
 KEY_PATH = TESTS / "expected_part2" / "entries.csv"
-STATEMENTS = [
-    ROOT / "examples" / "Sample Statement 1 - Maple Northern Bank chequing.pdf",
-    ROOT / "examples" / "Sample Statement 2 - Lakeshore Trust business credit card.pdf",
-]
+# Pinecrest's own documents: its card statement and the receipts. Statement 1 is another business's
+# (Harbourview Landscaping), and the cheques carry nothing that ties them to Pinecrest.
+STATEMENTS = [ROOT / "examples" / "Sample Statement 2 - Lakeshore Trust business credit card.pdf"]
+OTHER_BUSINESS_STATEMENT = ROOT / "examples" / "Sample Statement 1 - Maple Northern Bank chequing.pdf"
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +44,7 @@ def setup():
     items = build_items(
         statements,
         load_receipts(part1 / "receipts.csv"), load_duplicates(part1 / "receipt_duplicates.csv"),
-        load_cheques(part1 / "cheques.csv"), load_duplicates(part1 / "cheque_duplicates.csv"),
+        [], {},
         vendors, client,
     )
     return client, chart, vendors, statements, items
@@ -62,11 +62,8 @@ def test_client_files_and_statement_accounts(setup):
     client, chart, vendors, statements, _ = setup
     assert client == "Pinecrest Bakery Inc"
     assert len(chart) == 33 and len(vendors) == 17
-    assert [(s.kind, s.account, s.holder) for s in statements] == [
-        ("bank", "1000", "HARBOURVIEW LANDSCAPING LTD."),
-        ("card", "1010", "PINECREST BAKERY INC."),
-    ]
-    assert [len(s.lines) for s in statements] == [20, 18]
+    assert [(s.kind, s.account, s.holder) for s in statements] == [("card", "1010", "PINECREST BAKERY INC.")]
+    assert [len(s.lines) for s in statements] == [18]
 
 
 def test_vendor_matching_ignores_statement_prefixes(setup):
@@ -89,8 +86,15 @@ def test_items_are_exactly_the_answer_keys(setup, key):
 def test_receipts_match_their_statement_lines(setup):
     items = {i.item_id: i for i in setup[4]}
     assert items["R11"].line.description == "PARKING - GREEN P #4421"  # fuzzy vendor match
-    assert items["R12"].line.line_id == "1000-02"  # paid by debit: found on the bank statement
     assert items["R16"].line is None and items["R16"].payment.startswith("not paid")
+
+
+def test_debit_receipts_without_a_bank_statement_are_noted_not_held(setup):
+    items = {i.item_id: i for i in setup[4]}
+    for receipt_id in ("R05", "R06", "R12", "R13"):
+        item = items[receipt_id]
+        assert item.line is None and item.paid_with == "bank"
+        assert [(f.code, f.severity) for f in item.flags] == [("PAYMENT_UNCONFIRMED", "note")]
 
 
 def test_duplicates_and_sign_mismatch_are_flagged(setup):
@@ -101,10 +105,27 @@ def test_duplicates_and_sign_mismatch_are_flagged(setup):
     assert items["R08"].amount == Decimal("32.50")
 
 
-def test_entity_mismatch_on_every_line_of_the_other_business_statement(setup):
-    for item in setup[4]:
-        has_flag = any(f.code == "ENTITY_MISMATCH" for f in item.flags)
-        assert has_flag == (item.line is not None and item.line.account == "1000"), item.item_id
+def test_statement_in_another_business_name_is_set_aside(setup):
+    client, chart, vendors, _, _ = setup
+    statements = load_statements([OTHER_BUSINESS_STATEMENT, *STATEMENTS], chart)
+    kept, skipped = split_by_holder(statements, client)
+    assert [s.holder for s in kept] == ["PINECREST BAKERY INC."]
+    assert [s.holder for s in skipped] == ["HARBOURVIEW LANDSCAPING LTD."]
+
+    # If it is included anyway (--include-other-businesses), every one of its lines is flagged.
+    items = build_items(skipped, [], {}, [], {}, vendors, client)
+    assert len(items) == 20
+    assert all(any(f.code == "ENTITY_MISMATCH" for f in i.flags) for i in items)
+
+
+def test_cheques_post_from_the_chequing_account(setup):
+    client, chart, vendors, _, _ = setup
+    cheques = load_cheques(TESTS / "expected_outputs" / "cheques.csv")
+    items = build_items([], [], {}, cheques, {}, vendors, client)
+    assert [i.item_id for i in items] == [f"CHQ-{n}" for n in range(1001, 1011)]
+    coding = Coding(treatment="expense", account_number="6300", tax_code="Exempt", confidence="low",
+                    concerns=["new vendor"], explanation="x")
+    assert make_entry(items[4], coding, chart).bank_account == "1000"
 
 
 # --------------------------------------------------------------------------- HST math
@@ -177,6 +198,8 @@ def test_a_perfect_agent_reproduces_the_answer_key(setup, key, tmp_path):
     assert result["unflagged_but_wrong"] == []
     assert result["sent_to_review_unnecessarily"] == []
     assert result["unflagged_precision"] == "100.0%"
+    by_id = {e.item_id: e for e in entries}
+    assert by_id["R05"].bank_account == "1000" and not by_id["R05"].needs_review  # debit, no bank statement
 
     # review.csv: every flagged item, review first, then the missing-receipt follow-ups.
     with (tmp_path / "review.csv").open() as f:

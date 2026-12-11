@@ -1,0 +1,37 @@
+{
+ "client": "Pinecrest Bakery Inc",
+ "model": "deepseek/deepseek-v4.1-flash",
+ "provider": "coreweave",
+ "prompt_version": "coding_v2",
+ "reasoning": "low",
+ "items": 25,
+ "coded_by_agent": 23,
+ "needs_review": 3,
+ "ready_to_post": 22,
+ "flags": {
+  "DUPLICATE": 2,
+  "PAYMENT_UNCONFIRMED": 4,
+  "SIGN_MISMATCH": 1,
+  "AGENT_NOTE": 3,
+  "RECEIPT_MISSING": 4
+ },
+ "cost_usd": "0.00384",
+ "cost_per_coded_item_usd": "0.00017",
+ "seconds_total": 5.0,
+ "seconds_per_item_avg": 1.04,
+ "seconds_per_item_max": 1.54,
+ "requests": 23,
+ "tool_calls": 0,
+ "input_tokens": 82031,
+ "output_tokens": 5953,
+ "statements_skipped": [],
+ "statements": [
+  {
+   "file": "Sample Statement 2 - Lakeshore Trust business credit card.pdf",
+   "holder": "PINECREST BAKERY INC.",
+   "account": "1010",
+   "lines": 18,
+   "reconciles": true
+  }
+ ]
+}

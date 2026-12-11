@@ -1,5 +1,3 @@
-"""`uv run agent`: code every item, write entries.csv, review.csv, run_report.json and traces.jsonl."""
-
 from __future__ import annotations
 
 import argparse
@@ -25,7 +23,7 @@ from .load import (
     find_client_files, load_chart, load_cheques, load_duplicates, load_receipts, load_statements, load_vendors,
     run_capture,
 )
-from .match import build_items
+from .match import build_items, split_by_holder
 from .models import Entry, Item
 from .rules import make_entry
 
@@ -57,7 +55,7 @@ async def code_items(
                 result = await agent.run(
                     item_prompt(item), deps=deps, model=model, model_settings=settings, usage_limits=PER_ITEM_LIMITS,
                 )
-            except Exception as exc:  # one bad item must not stop the batch
+            except Exception as exc:
                 item.flag("AGENT_ERROR", f"The agent failed on this item ({type(exc).__name__}: {exc}).")
                 stats["errors"] += 1
                 return make_entry(item, None, deps.chart, seconds=time.monotonic() - started)
@@ -118,7 +116,7 @@ def gather_inputs(args) -> tuple[list[Path], Path | None, Path | None, Path | No
     def part_one(kind: str, path: Path | None) -> tuple[Path | None, Path | None]:
         if path is None:
             return None, None
-        if path.is_dir():  # a folder of documents: run Part 1's capture.py on it first
+        if path.is_dir():
             folder = run_capture(kind, path, args.output / "part1")
             return folder / f"{kind}s.csv", folder / f"{kind}_duplicates.csv"
         return path, path.with_name(f"{kind}_duplicates.csv")
@@ -141,6 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--output", type=Path, default=Path("output/part2"), help="output folder (default: output/part2)")
     parser.add_argument("--reasoning", default="low", choices=["none", "minimal", "low", "medium", "high"],
                         help="the model's reasoning effort (default: low)")
+    parser.add_argument("--include-other-businesses", action="store_true",
+                        help="code statements issued to another business anyway, flagging every line (default: skip them)")
     parser.add_argument("--concurrency", type=int, default=5, help="items coded at once (default: 5)")
     parser.add_argument("--max-cost", type=Decimal, default=Decimal("0.50"), help="stop coding new items past this many USD (default: 0.50)")
     args = parser.parse_args(argv)
@@ -157,6 +157,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    statements, skipped = split_by_holder(statements, client)
+    if args.include_other_businesses:
+        statements += skipped
+    else:
+        for s in skipped:
+            print(f"Warning: skipped {Path(s.path).name}: it is issued to {s.holder}, not {client}. "
+                  f"Use --include-other-businesses to code it anyway.", file=sys.stderr)
     for s in statements:
         if s.reconciles is False:
             print(f"Warning: {Path(s.path).name} does not reconcile; its lines may be wrong.", file=sys.stderr)
@@ -191,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         "seconds_per_item_avg": round(sum(e.seconds for e in coded) / len(coded), 2) if coded else 0,
         "seconds_per_item_max": round(max((e.seconds for e in coded), default=0), 2),
         **stats,
+        "statements_skipped": [] if args.include_other_businesses else [
+            {"file": Path(s.path).name, "holder": s.holder} for s in skipped],
         "statements": [{"file": Path(s.path).name, "holder": s.holder, "account": s.account, "lines": len(s.lines),
                         "reconciles": s.reconciles} for s in statements],
     }

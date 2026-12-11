@@ -113,3 +113,28 @@ def parse_statement_date(text: str, start: date | None, end: date | None) -> dat
     if not m or start is None or end is None:
         return None
     return resolve_year(_MONTH_NUMBERS[m[1].upper()], int(m[2]), start, end)
+
+
+# Go Fig's date style (from the Week 1 brief), used in every CSV this project writes.
+DATE_FORMAT = "%d/%m/%Y"
+
+
+def format_date(d: date) -> str:
+    """date(2026, 9, 6) -> '06/09/2026'."""
+    return d.strftime(DATE_FORMAT)
+
+
+def read_date(text: str) -> date | None:
+    """'06/09/2026' (Go Fig's style) or '2026-09-06' (ISO) -> date; anything else -> None."""
+    text = (text or "").strip()
+    if m := re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", text):
+        try:
+            return date(int(m[3]), int(m[2]), int(m[1]))
+        except ValueError:
+            return None
+    if m := _ISO_DATE.match(text):
+        try:
+            return date(int(m[1]), int(m[2]), int(m[3]))
+        except ValueError:
+            return None
+    return None

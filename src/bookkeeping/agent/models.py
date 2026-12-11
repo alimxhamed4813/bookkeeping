@@ -1,5 +1,3 @@
-"""Data shapes for the Part 2 coding agent."""
-
 from __future__ import annotations
 
 from datetime import date
@@ -19,7 +17,7 @@ CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
 class Account(BaseModel):
     number: str
     name: str
-    type: str  # Bank, Credit Card, Asset, Liability, Equity, Income, Cost of Sales, Expense
+    type: str
     default_tax: str
     notes: str = ""
 
@@ -38,18 +36,18 @@ class VendorMatch(BaseModel):
     account_name: str
     tax_code: str
     basis: str
-    score: float  # 0-100 fuzzy name similarity
+    score: float
 
 
 class StatementLine(BaseModel):
-    line_id: str  # e.g. "1010-07": the statement's account number and the line's position
-    account: str  # the client's account this statement belongs to (1000 chequing, 1010 card)
+    line_id: str
+    account: str
     kind: Literal["bank", "card"]
-    statement: str  # file name
-    holder: str  # name the statement is issued to
+    statement: str
+    holder: str
     date: date
     description: str
-    amount: Decimal  # money in positive, money out negative
+    amount: Decimal
 
 
 class Statement(BaseModel):
@@ -93,23 +91,21 @@ class Cheque(BaseModel):
 
 class Flag(BaseModel):
     code: str
-    # review: a person must check the coding. documents: ask the client for a receipt.
-    # note: worth reading, but doesn't hold the item back.
     severity: Literal["review", "documents", "note"]
     reason: str
 
 
 class Item(BaseModel):
-    """One economic event: a document, a statement line, or a document matched to its line."""
 
     item_id: str
     date: date | None
     description: str
-    amount: Decimal  # money in positive, money out negative
+    amount: Decimal
     receipt: Receipt | None = None
     cheque: Cheque | None = None
     line: StatementLine | None = None
-    payment: str  # how it was paid, in words, for the agent
+    payment: str
+    paid_with: Literal["card", "bank"] | None = None
     duplicate_of: str | None = None
     vendor_matches: list[VendorMatch] = Field(default_factory=list)
     flags: list[Flag] = Field(default_factory=list)
@@ -142,11 +138,10 @@ class Coding(BaseModel):
 
 
 class Entry(BaseModel):
-    """One row of entries.csv: the item, its coding, the amounts and the review decision."""
 
     item_id: str
     sources: str
-    date: str  # DD/MM/YYYY
+    date: str
     description: str
     treatment: str
     account: str

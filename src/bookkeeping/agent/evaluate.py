@@ -1,9 +1,3 @@
-"""`uv run agent-eval`: score an entries.csv against the answer key, and compare repeated runs.
-
-The headline number is **unflagged precision**: of the items the agent did not send for review,
-how many are fully right. A bookkeeper only trusts the tool if that is 100%.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -22,7 +16,6 @@ def read(path: Path) -> dict[str, dict]:
 
 
 def coding_errors(got: dict, want: dict) -> list[str]:
-    """Fields where the output differs from the key, for items whose coding is scored."""
     if want["treatment"] == "not_posted":
         return [] if got["treatment"] == "not_posted" else [f"treatment {got['treatment']!r} (want not_posted)"]
     if want["score_coding"] != "yes":
@@ -69,7 +62,6 @@ def score(entries: dict[str, dict], key: dict[str, dict]) -> dict:
 
 
 def stability(runs: list[dict[str, dict]]) -> list[str]:
-    """Items whose coding or review decision changed between runs."""
     changed = []
     for item_id in sorted(set.intersection(*(set(r) for r in runs))):
         versions = {tuple(r[item_id][f] for f in ("treatment", "account", "tax_code", "needs_review")) for r in runs}

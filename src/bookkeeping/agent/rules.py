@@ -1,9 +1,9 @@
-"""After the agent decides: HST amounts, the remaining flags, and the confidence gate."""
-
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
 
+from ..parsing import format_date
+from .load import account_for
 from .models import CONFIDENCE_ORDER, Account, Coding, Entry, Item
 from .match import KNOWN_VENDOR
 
@@ -12,11 +12,6 @@ PURCHASE_TREATMENTS = {"expense", "bill", "refund"}
 
 
 def hst_amounts(item: Item, tax_code: str) -> tuple[Decimal, Decimal]:
-    """(claimable HST, net) for the item, both with the item's sign.
-
-    HST comes from the receipt's tax line when there is one; otherwise it is estimated as 13/113
-    of the total. For "HST 50%" (meals), half of the HST is claimable. Exempt and Out of scope: 0.
-    """
     amount = item.amount
     if tax_code not in ("HST 13%", "HST 50%"):
         return Decimal("0.00"), amount
@@ -61,29 +56,27 @@ def flag_after_coding(item: Item, coding: Coding) -> None:
                 severity="documents",
             )
     if coding.concerns:
-        # The agent decides whether its own concerns hold the item back, through its confidence:
-        # when it is highly confident they are kept as notes, otherwise the item goes to review.
         if coding.confidence == "high":
             item.flag("AGENT_NOTE", "; ".join(coding.concerns), severity="note")
         else:
             item.flag("AGENT_CONCERN", "; ".join(coding.concerns))
 
 
-def bank_account_for(item: Item, coding: Coding) -> str:
-    """The account the money moved through: the statement's account, AP for a bill, chequing for a cheque."""
+def bank_account_for(item: Item, coding: Coding, chart: dict[str, Account]) -> str:
     if coding.treatment == "bill":
         return "2000"
     if item.line is not None:
         return item.line.account
     if item.cheque is not None:
-        return "1000"
+        return account_for("bank", chart)
+    if item.paid_with is not None:
+        return account_for(item.paid_with, chart)
     return ""
 
 
 def make_entry(item: Item, coding: Coding | None, chart: dict[str, Account], cost: Decimal = Decimal(0), seconds: float = 0.0) -> Entry:
-    """Combine the item and the agent's coding into a row, applying the confidence gate."""
-    date = item.date.strftime("%d/%m/%Y") if item.date else ""
-    if coding is None:  # duplicates, or the agent failed
+    date = format_date(item.date) if item.date else ""
+    if coding is None:
         return Entry(
             item_id=item.item_id, sources=item.sources, date=date, description=item.description,
             treatment="not_posted" if item.duplicate_of else "", account="", account_name="", tax_code="",
@@ -96,7 +89,6 @@ def make_entry(item: Item, coding: Coding | None, chart: dict[str, Account], cos
     flag_after_coding(item, coding)
     hst, net = hst_amounts(item, coding.tax_code)
 
-    # The gate: code sets the ceiling from hard evidence; the agent can only lower it.
     review_flags = [f for f in item.flags if f.severity == "review"]
     ceiling = "high" if not review_flags else "low"
     confidence = min(ceiling, coding.confidence, key=CONFIDENCE_ORDER.__getitem__)
@@ -105,7 +97,7 @@ def make_entry(item: Item, coding: Coding | None, chart: dict[str, Account], cos
         item_id=item.item_id, sources=item.sources, date=date, description=item.description,
         treatment=coding.treatment, account=coding.account_number, account_name=account.name if account else "",
         tax_code=coding.tax_code, amount=f"{item.amount:.2f}", hst=f"{hst:.2f}", net=f"{net:.2f}",
-        bank_account=bank_account_for(item, coding), confidence=confidence,
+        bank_account=bank_account_for(item, coding, chart), confidence=confidence,
         needs_review=bool(review_flags) or confidence != "high", flags=item.flags,
         explanation=coding.explanation, cost_usd=cost, seconds=seconds,
     )

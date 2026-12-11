@@ -1,5 +1,3 @@
-"""The coding agent: one PydanticAI run per item, on DeepSeek V4.1 Flash through OpenRouter."""
-
 from __future__ import annotations
 
 import json
@@ -14,12 +12,11 @@ from pydantic_ai.models import Model
 from .match import vendor_matches
 from .models import Account, Coding, Item, StatementLine, Vendor
 
-PROMPT_VERSION = "coding_v1"
+PROMPT_VERSION = "coding_v2"
 PROMPT_FILE = Path(__file__).parent / "prompts" / f"{PROMPT_VERSION}.md"
 MODEL_NAME = "deepseek/deepseek-v4.1-flash"
-PROVIDER = "coreweave"  # pinned, with fallbacks off: $0.13 / $0.59 per million tokens
+PROVIDER = "coreweave"
 
-# Which account types each treatment may post to.
 ALLOWED_TYPES = {
     "expense": {"Expense", "Cost of Sales", "Asset"},
     "bill": {"Expense", "Cost of Sales", "Asset"},
@@ -49,7 +46,6 @@ def instructions(client: str, chart: dict[str, Account], vendors: list[Vendor]) 
 
 
 def openrouter_model(reasoning: str = "low") -> tuple[Model, dict]:
-    """The pinned OpenRouter model and its settings. Needs OPENROUTER_API_KEY (loaded from .env)."""
     from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
     from pydantic_ai.providers.openrouter import OpenRouterProvider
 
@@ -75,15 +71,15 @@ def build_agent(client: str, chart: dict[str, Account], vendors: list[Vendor]) -
         defer_model_check=True,
     )
 
-    @agent.tool
+    @agent.tool(description="Search the vendor history for a name. Returns the 3 closest vendors with a similarity score out of 100.")
     def find_vendor(ctx: RunContext[Deps], name: str) -> list[dict]:
-        """Search the vendor history for a name. Returns the 3 closest vendors with a similarity score out of 100."""
         return [m.model_dump() for m in vendor_matches(name, ctx.deps.vendors)]
 
-    @agent.tool
+    @agent.tool(
+        description="Find statement lines whose amount is within 1.00 of `amount` (either sign), dated between "
+        "date_from and date_to (YYYY-MM-DD). Use it when a receipt says it was paid but no line was matched."
+    )
     def search_payments(ctx: RunContext[Deps], amount: str, date_from: str, date_to: str) -> list[dict]:
-        """Find statement lines whose amount is within 1.00 of `amount` (either sign), dated between
-        date_from and date_to (YYYY-MM-DD). Use it when a receipt says it was paid but no line was matched."""
         try:
             target = abs(Decimal(amount))
             start, end = date.fromisoformat(date_from), date.fromisoformat(date_to)
@@ -117,7 +113,6 @@ def build_agent(client: str, chart: dict[str, Account], vendors: list[Vendor]) -
 
 
 def item_prompt(item: Item) -> str:
-    """The item as compact JSON for the agent."""
     data = {
         "item_id": item.item_id,
         "date": item.date.isoformat() if item.date else None,

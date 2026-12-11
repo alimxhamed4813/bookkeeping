@@ -1,5 +1,3 @@
-"""Load the client's chart of accounts and vendor history, and the captured documents."""
-
 from __future__ import annotations
 
 import csv
@@ -11,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from ..normalize import to_brief
-from ..parsing import find_period
+from ..parsing import find_period, read_date
 from ..pipeline import read_statement
 from .models import Account, Cheque, Receipt, ReceiptItem, Statement, StatementLine, Vendor
 
@@ -20,16 +18,11 @@ CAPTURE_SCRIPT = PROJECT_ROOT / "capture.py"
 HOLDER_RE = re.compile(r"^(?:#\s*)?(.*?\b(?:LTD|LIMITED|INC|CORP|CORPORATION|LLC|LLP|CO)\b\.?)", re.I | re.M)
 
 
-# --------------------------------------------------------------------------- client files
-
-
 def find_client_files(folder: Path) -> tuple[Path, Path, str]:
-    """The chart of accounts and vendor history in `folder`, and the client name from their file names."""
     chart = next(folder.glob("*Chart of Accounts*.csv"), None)
     vendors = next(folder.glob("*Vendor History*.csv"), None)
     if chart is None or vendors is None:
         raise FileNotFoundError(f"Expected '... Chart of Accounts.csv' and '... Vendor History.csv' in {folder}.")
-    # "Pinecrest Bakery Inc (INVENTED) - Chart of Accounts.csv" -> "Pinecrest Bakery Inc"
     client = re.sub(r"\s*\(.*?\)\s*", " ", chart.name.split(" - ")[0]).strip()
     return chart, vendors, client
 
@@ -56,16 +49,12 @@ def load_vendors(path: Path) -> list[Vendor]:
         ]
 
 
-# --------------------------------------------------------------------------- statements
-
-
 def account_for(kind: str, chart: dict[str, Account]) -> str:
     wanted = "Credit Card" if kind == "card" else "Bank"
     return next((a.number for a in chart.values() if a.type == wanted), "")
 
 
 def holder_name(text: str) -> str:
-    """The business a statement is issued to: the first line ending in Ltd, Inc, Corp and so on."""
     for line in text.splitlines():
         line = line.strip().lstrip("#").strip()
         if m := HOLDER_RE.match(line):
@@ -86,10 +75,9 @@ def load_statements(pdfs: list[Path], chart: dict[str, Account]) -> list[Stateme
         lines = []
         for day, description, amount in to_brief(table, (start, end)):
             counters[account] = counters.get(account, 0) + 1
-            d, m, y = map(int, day.split("/"))
             lines.append(StatementLine(
                 line_id=f"{account}-{counters[account]:02d}", account=account, kind=kind, statement=pdf.name,
-                holder=holder, date=date(y, m, d), description=description, amount=Decimal(amount),
+                holder=holder, date=read_date(day), description=description, amount=Decimal(amount),
             ))
         statements.append(Statement(
             path=str(pdf), kind=kind, account=account, holder=holder, period_start=start, period_end=end,
@@ -98,11 +86,7 @@ def load_statements(pdfs: list[Path], chart: dict[str, Account]) -> list[Stateme
     return statements
 
 
-# --------------------------------------------------------------------------- receipts and cheques (Part 1)
-
-
 def run_capture(kind: str, folder: Path, output_dir: Path) -> Path:
-    """Run Part 1's capture.py on a folder of documents and return the folder of CSVs it wrote."""
     output_dir.mkdir(parents=True, exist_ok=True)
     result = subprocess.run(
         [sys.executable, str(CAPTURE_SCRIPT), kind, str(folder), "-o", str(output_dir)],
@@ -118,6 +102,13 @@ def _decimal(text: str) -> Decimal | None:
     return Decimal(text) if text else None
 
 
+def _date(text: str, source: Path) -> date:
+    when = read_date(text)
+    if when is None:
+        raise RuntimeError(f"{source.name}: can't read the date {text!r} (expected DD/MM/YYYY).")
+    return when
+
+
 def load_receipts(csv_path: Path) -> list[Receipt]:
     receipts = []
     with csv_path.open(newline="", encoding="utf-8") as f:
@@ -130,7 +121,7 @@ def load_receipts(csv_path: Path) -> list[Receipt]:
                 i += 1
             receipts.append(Receipt(
                 number=row["receipt_number"], vendor=row["vendor"], location=row["location"],
-                date=date.fromisoformat(row["date"]), items=items, subtotal=_decimal(row["subtotal"]),
+                date=_date(row["date"], csv_path), items=items, subtotal=_decimal(row["subtotal"]),
                 tax_label=row["tax"], tax_amount=_decimal(row["tax_amount"]), total=Decimal(row["total"]),
                 paid_by=row["paid_by"], note=row["note"],
             ))
@@ -141,10 +132,7 @@ def load_cheques(csv_path: Path) -> list[Cheque]:
     cheques = []
     with csv_path.open(newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            try:
-                when = date.fromisoformat(row["date"])
-            except ValueError:
-                when = None
+            when = read_date(row["date"])
             cheques.append(Cheque(
                 number=row["cheque_number"], date=when, payee=row["payee"], amount=Decimal(row["amount"] or "0"),
                 memo=row["memo"], bank=row["bank"],
@@ -153,7 +141,6 @@ def load_cheques(csv_path: Path) -> list[Cheque]:
 
 
 def load_duplicates(csv_path: Path) -> dict[str, str]:
-    """{duplicate number: the number it repeats}, from capture.py's *_duplicates.csv."""
     if not csv_path.exists():
         return {}
     with csv_path.open(newline="", encoding="utf-8") as f:

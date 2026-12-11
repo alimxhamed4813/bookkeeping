@@ -33,6 +33,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from bookkeeping.ocr import OcrUnavailableError, ledger, read_document
+from bookkeeping.parsing import format_date, read_date
 
 SUPPORTED = {".pdf", ".png", ".jpg", ".jpeg"}
 PARALLEL_REQUESTS = 4
@@ -98,6 +99,15 @@ def plain_amount(text: str) -> str:
     return f"{value:.2f}" if value is not None else ""
 
 
+def receipt_date(path: Path, printed: str) -> str:
+    """The printed date in Go Fig's DD/MM/YYYY style ('2026-09-06' -> '06/09/2026')."""
+    when = read_date(printed) or parse_handwritten_date(printed)
+    if when is None:
+        warn(f"{path.name}: could not understand the date {printed!r}; left as printed.")
+        return printed.strip()
+    return format_date(when)
+
+
 def read_receipt(path: Path) -> dict:
     fields = read_document(path, RECEIPT_PROMPT, RECEIPT_SCHEMA).data
     number = fields["receipt_number"].strip().lstrip("#").strip()
@@ -106,7 +116,7 @@ def read_receipt(path: Path) -> dict:
         "receipt_number": number[:1] + number[1:].translate(LOOKS_LIKE_DIGIT),
         "vendor": fields["vendor"].strip(),
         "location": fields["location"].strip(),
-        "date": fields["date"].strip(),
+        "date": receipt_date(path, fields["date"]),
         "items": [(item["description"].strip(), plain_amount(item["amount"])) for item in fields["items"]],
         "subtotal": plain_amount(fields["subtotal"]),
         "tax": fields["tax_label"].strip(),
@@ -207,7 +217,7 @@ def read_cheque(path: Path) -> dict:
     address = re.sub(r"\s*\n\s*", ", ", seen["bank_address"].strip())
     return {
         "cheque_number": re.sub(r"\D", "", seen["cheque_number"]),
-        "date": cheque_date.isoformat() if cheque_date else seen["date"].strip(),
+        "date": format_date(cheque_date) if cheque_date else seen["date"].strip(),
         "payee": tidy(seen["payee"]),
         "amount": f"{amount:.2f}" if amount is not None else "",
         # Once the words have been understood, write them out in one consistent style.
@@ -262,10 +272,8 @@ def fix_outlier_years(paths: list[Path], rows: list[dict]) -> None:
     """
     dated = []
     for path, row in zip(paths, rows):
-        try:
-            dated.append((path, row, date.fromisoformat(row["date"])))
-        except ValueError:
-            continue
+        if (read := read_date(row["date"])) is not None:
+            dated.append((path, row, read))
     if len(dated) < 3:
         return
     middle = sorted(d for _, _, d in dated)[len(dated) // 2]
@@ -283,7 +291,7 @@ def fix_outlier_years(paths: list[Path], rows: list[dict]) -> None:
             f"{path.name}: the year was read as {read.year}, which does not fit the other cheques in this "
             f"batch (around {middle:%b %Y}). Used {best.year}; please check."
         )
-        row["date"] = best.isoformat()
+        row["date"] = format_date(best)
 
 
 def parse_figures(text: str) -> Decimal | None:

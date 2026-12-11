@@ -49,10 +49,6 @@ def assert_same_csv(actual: Path, expected: Path) -> None:
     assert len(got) == len(want), f"expected {len(want) - 1} rows, got {len(got) - 1}"
 
 
-# Handwriting that Mistral OCR (through OpenRouter) misreads. The expected CSV holds what the
-# cheque actually says, so these rows are expected to fail. Mistral OCR is not fully repeatable
-# (1007 has come back as both "Printing Inc" and "Printing Co"), so these are not strict: a run
-# that happens to read one correctly passes. The cache in .cache/ocr pins whichever reading came first.
 KNOWN_MISREADS = {
     "1002": "payee 'Bayview Equipment Rental Ltd' is read as 'Bay View Equipment Rental Ltd'",
     "1007": "payee 'Ridgeway Printing Inc' is sometimes read as 'Ridgeway Printing Co'",

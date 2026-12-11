@@ -13,7 +13,7 @@ import re
 from datetime import date
 from decimal import Decimal
 
-from .parsing import parse_amount, parse_statement_date
+from .parsing import format_date, parse_amount, parse_statement_date
 from .table import DESCRIPTION_HEADER_RE, Table
 
 BRIEF_HEADER = ["Date", "Description", "Amount"]
@@ -75,5 +75,5 @@ def to_brief(table: Table, period: tuple[date | None, date | None]) -> list[list
                     f"The date {row[0]!r} has no year, and no statement period was found to supply one."
                 )
             raise BriefFormatError(f"Could not read the date {row[0]!r}.")
-        rows.append([when.strftime("%d/%m/%Y"), description, f"{amount:.2f}"])
+        rows.append([format_date(when), description, f"{amount:.2f}"])
     return rows

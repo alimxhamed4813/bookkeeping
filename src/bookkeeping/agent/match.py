@@ -1,11 +1,3 @@
-"""Turn documents and statement lines into items: duplicates set aside, receipts matched to lines.
-
-Everything here is deterministic. An item is one economic event:
-- a receipt or bill, plus the statement line that paid it (if found);
-- a cheque, plus the statement line that cleared it (if found);
-- a statement line with no document.
-"""
-
 from __future__ import annotations
 
 import re
@@ -16,15 +8,13 @@ from rapidfuzz import fuzz, process, utils
 
 from .models import Cheque, Item, Receipt, Statement, StatementLine, Vendor, VendorMatch
 
-DAYS_BEFORE = 3  # a statement line may be dated up to 3 days before the receipt...
-DAYS_AFTER = 7  # ...or up to 7 days after it (posting delays)
-SAME_VENDOR = 80  # fuzzy score for "this line is from the receipt's vendor"
-KNOWN_VENDOR = 90  # fuzzy score for "this is a vendor in the history"
+DAYS_BEFORE = 3
+DAYS_AFTER = 7
+SAME_VENDOR = 80
+KNOWN_VENDOR = 90
 
 
 def vendor_matches(name: str, vendors: list[Vendor], limit: int = 3) -> list[VendorMatch]:
-    """The closest vendors in the history. Token-set matching ignores extra words such as
-    'POS PURCHASE -' or a store number, so 'PARKING - GREEN P #4421' matches 'GREEN P'."""
     if not name.strip():
         return []
     by_name = {v.name: v for v in vendors}
@@ -44,13 +34,19 @@ def _same_vendor(a: str, b: str) -> bool:
 
 
 def payment_kind(paid_by: str) -> str | None:
-    """'card', 'bank', or None when the receipt does not say it was paid."""
     text = paid_by.lower()
     if re.search(r"visa|mastercard|master card|amex|american express|credit", text):
         return "card"
     if re.search(r"debit|cheque|check|bank|e-transfer|etransfer|cash", text):
         return "bank"
     return None
+
+
+def split_by_holder(statements: list[Statement], client: str) -> tuple[list[Statement], list[Statement]]:
+    keep, other = [], []
+    for statement in statements:
+        (other if statement.holder and not _same_vendor(statement.holder, client) else keep).append(statement)
+    return keep, other
 
 
 def _in_period(statement: Statement, when) -> bool:
@@ -70,7 +66,6 @@ def build_items(
     all_lines = [line for s in statements for line in s.lines]
     items: list[Item] = []
 
-    # Receipts and bills.
     for receipt in receipts:
         if receipt.number in receipt_duplicates:
             original = receipt_duplicates[receipt.number]
@@ -83,7 +78,6 @@ def build_items(
             continue
         items.append(_receipt_item(receipt, statements, all_lines, used))
 
-    # Cheques.
     for cheque in cheques:
         if cheque.number in cheque_duplicates:
             item = Item(
@@ -95,7 +89,6 @@ def build_items(
             continue
         items.append(_cheque_item(cheque, all_lines, used))
 
-    # Statement lines no document explains.
     for line in all_lines:
         if line.line_id not in used:
             items.append(Item(
@@ -123,6 +116,7 @@ def _receipt_item(receipt: Receipt, statements: list[Statement], all_lines: list
     if kind is None:
         item.payment = "not paid: no payment shown on the document" + (f" ({receipt.note})" if receipt.note else "")
         return item
+    item.paid_with = kind
 
     candidates = [
         line for line in all_lines
@@ -134,12 +128,20 @@ def _receipt_item(receipt: Receipt, statements: list[Statement], all_lines: list
     ]
     if not candidates:
         covering = [s for s in statements if s.kind == kind and _in_period(s, receipt.date)]
-        item.payment = f"paid by {receipt.paid_by}; no matching {kind} statement line"
         if covering:
+            item.payment = f"paid by {receipt.paid_by}; no matching {kind} statement line"
             item.flag(
                 "PAYMENT_NOT_FOUND",
                 f"Receipt says paid by {receipt.paid_by}, but no line for {receipt.total} appears on "
                 f"{covering[0].path.split('/')[-1]}, which covers {receipt.date}.",
+            )
+        else:
+            item.payment = f"paid by {receipt.paid_by}; no {kind} statement was provided for this date"
+            item.flag(
+                "PAYMENT_UNCONFIRMED",
+                f"Receipt says paid by {receipt.paid_by}, but no {kind} statement covering {receipt.date} was "
+                f"provided, so the payment can't be confirmed.",
+                severity="note",
             )
         return item
 

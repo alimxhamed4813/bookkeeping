@@ -210,18 +210,18 @@ fields as JSON.
 
 ```csv
 cheque_number,date,payee,amount,amount_in_words,memo,bank,bank_address
-1001,2026-08-04,Northside Aggregates Inc,1250.00,One thousand two hundred fifty and 00/100,Gravel delivery Jul 28,Maple Northern Bank,"100 Maple Avenue, Anytown, ON L0L 0L1"
+1001,04/08/2026,Northside Aggregates Inc,1250.00,One thousand two hundred fifty and 00/100,Gravel delivery Jul 28,Maple Northern Bank,"100 Maple Avenue, Anytown, ON L0L 0L1"
 ```
 
 **`receipts.csv`** has one row per receipt. Each line item gets a pair of columns:
 
 ```csv
 receipt_number,vendor,location,date,item_1,item_1_amount,item_2,item_2_amount,subtotal,tax,tax_amount,total,paid_by,note
-R01,FLOURWORKS SUPPLY CO,"Mississauga, ON",2026-09-06,Bread flour 25kg,447.40,Yeast and bakery sundries,298.26,745.66,HST 13%,96.94,842.60,Visa ending 0000 (approved),
+R01,FLOURWORKS SUPPLY CO,"Mississauga, ON",06/09/2026,Bread flour 25kg,447.40,Yeast and bakery sundries,298.26,745.66,HST 13%,96.94,842.60,Visa ending 0000 (approved),
 ```
 
 Values are cleaned up:
-- Dates are written as `YYYY-MM-DD` and amounts as plain numbers such as `1250.00`.
+- Dates are written as `DD/MM/YYYY`, Go Fig's style from the Week 1 brief, and amounts as plain numbers such as `1250.00`.
 - Names and memos are kept as written, without trailing punctuation.
 - An unpaid invoice has an empty `paid_by` and its wording in `note` (e.g. `INVOICE - amount due in 30 days`).
 
@@ -273,139 +273,141 @@ Mistral OCR itself isn't fully repeatable: two reads of the same cheque 1007 gav
 
 ## Part 2: the coding agent
 
-For every item, the agent suggests:
-- the account and HST treatment;
-- whether it's an expense (paid), a bill (unpaid), a refund, a transfer between the client's own
-  accounts, and so on.
+For every item, the agent:
+- suggests the account and HST treatment;
+- records paid items as expenses and unpaid items as bills;
+- matches receipts to bank and card lines;
+- explains each suggestion;
+- flags anything it is unsure about for review.
 
-It also matches receipts to statement lines, sets duplicates aside, and explains each suggestion.
-Anything it is unsure about is flagged for review. The client is Pinecrest Bakery Inc (invented),
-whose chart of accounts and vendor history are in [`part_two_materials/`](part_two_materials/).
+### Architecture
 
-### How to run
+```
+statement PDFs ─────► starter-task reader ─► brief lines ──┐
+receipts, cheques ──► Part 1 capture.py ───► CSVs ─────────┼─► match ─► agent (one call per item) ─► rules ─► entries.csv
+chart of accounts + vendor history ────────────────────────┘                                                review.csv
+```
+
+| Step | Code | What it does |
+|---|---|---|
+| Load | [`load.py`](src/bookkeeping/agent/load.py) | Reads the chart of accounts, vendor history, statements and Part 1 CSVs |
+| Match | [`match.py`](src/bookkeeping/agent/match.py) | Skips statements issued to another business. Sets duplicates aside. Matches each receipt to its statement line: same amount, close date, similar vendor name, and card or bank as the receipt says. |
+| Agent | [`coding_agent.py`](src/bookkeeping/agent/coding_agent.py), prompt in [`coding_v2.md`](src/bookkeeping/agent/prompts/coding_v2.md) | One model call per item. It chooses the treatment, account and tax code, and explains why. A validator sends back answers that break the chart's rules. |
+| Rules | [`rules.py`](src/bookkeeping/agent/rules.py) | Computes the HST amounts and raises the remaining flags. Any review flag, or an agent that isn't highly confident, holds the item for review. |
+| Commands | [`run.py`](src/bookkeeping/agent/run.py), [`evaluate.py`](src/bookkeeping/agent/evaluate.py) | `agent` codes the items; `agent-eval` scores them against an answer key |
+
+**What "flagged" means:** a flag is a reason, attached to an item, that a person should look at
+it. Each flag has a code (in the `flags` column of `entries.csv`) and a plain-English reason (in
+`review.csv`). There are three kinds:
+
+| Kind | Effect | Codes |
+|---|---|---|
+| Review | Holds the item: it is **sent to review** instead of being ready to post | `DUPLICATE`, `SIGN_MISMATCH` (receipt says purchase, card line says return), `NEW_VENDOR`, `MISC_ACCOUNT` (coded to 7200), `AGENT_CONCERN` (the agent raised a concern and isn't highly confident), `ENTITY_MISMATCH` (only with `--include-other-businesses`), plus `AMBIGUOUS_MATCH`, `PAYMENT_NOT_FOUND`, `HISTORY_CONFLICT` and `ARITHMETIC`, which never came up on the samples |
+| Documents | The item can still post; ask the client for the receipt | `RECEIPT_MISSING` (HST claimed with no receipt) |
+| Note | Shown, but changes nothing | `PAYMENT_UNCONFIRMED` (receipt says it was paid, but no statement for that date was provided), `AGENT_NOTE` (a concern from a highly confident agent) |
+
+An item is sent to review (`needs_review` = yes) if it has any review flag, or if the agent isn't
+highly confident. Everything else is ready to post.
+
+**Dependencies:**
+- `OPENROUTER_API_KEY` in `.env` (see [Setup](#setup)).
+- The model is DeepSeek V4.1 Flash through OpenRouter, pinned to the CoreWeave provider.
+- Python packages: `pydantic-ai-slim`, `rapidfuzz` and `python-dotenv`, installed by uv.
+- Folders of receipts or cheques are first read with Part 1's OCR.
+
+### Running
 
 ```bash
 uv run agent --client part_two_materials \
-  --statements "examples/Sample Statement 1 - Maple Northern Bank chequing.pdf" \
-               "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" \
-  --receipts part_one_examples/part_one_reciepts \
-  --cheques part_one_examples/part_one_cheques
+  --statements "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" \
+  --receipts part_one_examples/part_one_reciepts
 ```
 
-```
-Coding 51 items for Pinecrest Bakery Inc with deepseek/deepseek-v4.1-flash (coreweave) ...
-Coded 51 items in 44s for $0.0235 (18 ready to post, 33 need review).
-```
+- `--client`: the folder holding the chart of accounts and vendor history CSVs.
+- `--receipts`, `--cheques`: a folder of documents, or a CSV from `capture.py`.
+- `--include-other-businesses`: code statements issued to another business anyway, with every line flagged.
+- `-o`: the output folder. Default: `output/part2`.
+- `--reasoning`: `none`, `low` (default) or `medium`.
 
-| Option | Meaning |
-|---|---|
-| `--client` | Folder with the `... Chart of Accounts.csv` and `... Vendor History.csv` files. The client's name comes from the file names. |
-| `--statements` | Statement PDFs, or folders of them. A card statement posts to the chart's Credit Card account, a bank statement to its Bank account. |
-| `--receipts`, `--cheques` | A folder of documents (Part 1's `capture.py` runs on it first), or a `receipts.csv` / `cheques.csv` from an earlier capture. |
-| `-o` | Output folder. Default: `output/part2`. |
-| `--reasoning` | The model's reasoning effort: `none`, `minimal`, `low` (default), `medium`, `high`. |
-| `--max-cost` | Stop coding new items once a run has spent this many USD. Default: 0.50. |
+The output folder gets four files:
+- `entries.csv`: every item with its coding, amounts, flags and explanation.
+- `review.csv`: only the items a person must check, with the reasons.
+- `run_report.json`: cost, timing, and any statements skipped.
+- `traces.jsonl`: everything the model saw and answered.
 
-Statement 3 is left out of the example because it belongs to a different business and matches none of Pinecrest's documents.
-
-### What it writes (in `output/part2/`)
-
-- **`entries.csv`**: one row per item.
-  - `sources`, e.g. `R01 + 1010-01`, a receipt matched to the first line of the card statement.
-  - `treatment`, `account`, `tax_code`.
-  - `amount`, `hst` (claimable) and `net`, signed: money out is negative.
-  - `bank_account`: the account the money moved through. A bill uses 2000 Accounts Payable.
-  - `confidence`, `needs_review`, `flags`, `explanation`.
-- **`review.csv`**: the items a person must look at, each with its reasons. Items that only need
-  a receipt from the client come last.
-- **`run_report.json`**: model, provider, prompt version, flags by type, total cost and cost per
-  item, time per item, and tokens.
-- **`traces.jsonl`**: every message and tool call per item, for checking why the agent decided what it did.
-
-### How it works
-
-Code does everything that has one right answer. The model only makes the judgment calls.
-
-1. **Build items** ([`match.py`](src/bookkeeping/agent/match.py)). Statements are read in the
-   brief format; receipts and cheques come from Part 1.
-   - Duplicates are set aside, so they can't use up a statement line.
-   - A receipt is matched to a statement line when all of these hold:
-     - the amounts are exactly equal;
-     - the line is dated within 3 days before to 7 days after the receipt;
-     - the vendor names are similar (fuzzy, so `PARKING - GREEN P #4421` matches `GREEN P`);
-     - the payment method agrees: "Visa" looks on the card statement, "Debit" on the bank statement.
-   - A matched pair becomes one item. Each leftover statement line is an item of its own.
-2. **The agent** ([`coding_agent.py`](src/bookkeeping/agent/coding_agent.py), prompt in
-   [`prompts/coding_v1.md`](src/bookkeeping/agent/prompts/coding_v1.md)) is one PydanticAI run
-   per item.
-   - It sees the item's documents, how it was paid, and the closest vendors from the history.
-   - It has two lookup tools: `find_vendor` and `search_payments`.
-   - It answers with a treatment, account, tax code, confidence, concerns and an explanation.
-   - A validator sends back answers that break the rules, with the reason: an account not in
-     the chart, an expense posted to a bank account, a transfer charged HST, or 7200
-     Miscellaneous with no reason given.
-3. **Amounts, flags and the confidence gate** ([`rules.py`](src/bookkeeping/agent/rules.py)).
-   - HST comes from the receipt's tax line when there is one, and is otherwise estimated as 13/113
-     of the total. For meals, half of the HST is claimable.
-   - The flags are below. Any `review` flag caps the confidence at low.
-   - The agent can lower confidence but never raise it.
-   - An item is ready to post only if it has no `review` flag and the agent is highly confident.
-
-| Flag | Severity | When |
-|---|---|---|
-| `DUPLICATE` | review | Same document as an earlier one; not posted |
-| `SIGN_MISMATCH` | review | The receipt reads like a purchase, but its statement line is money returned |
-| `AMBIGUOUS_MATCH`, `PAYMENT_NOT_FOUND` | review | Several lines fit a receipt, or a paid receipt has no line on a statement that covers its date |
-| `ENTITY_MISMATCH` | review | The statement is in another business's name |
-| `NEW_VENDOR`, `HISTORY_CONFLICT`, `MISC_ACCOUNT` | review | Vendor not in the history; agent disagrees with the history; coded to 7200 |
-| `ARITHMETIC` | review | The receipt's lines don't add up |
-| `AGENT_CONCERN` | review | The agent raised a concern and is not highly confident |
-| `RECEIPT_MISSING` | documents | HST is claimed with no receipt or bill: ask the client for it |
-| `AGENT_NOTE` | note | A concern from a highly confident agent; shown, but doesn't hold the item back |
-
-### Results on the samples
-
-The answer key, [`tests/expected_part2/entries.csv`](tests/expected_part2/entries.csv), has 51
-items, each with a rationale. It is graded with:
+To score a run against the answer key:
 
 ```bash
 uv run agent-eval output/part2/entries.csv
 ```
 
-What is graded:
-- the coding of every item whose right answer is clear;
-- the flags each item must carry;
-- whether each item that must be reviewed was sent to review.
+### Results on the Pinecrest Bakery materials
 
-Items with no clear answer (unknown cheques, deposits) are only graded on being flagged. Passing
-several `entries.csv` files also reports which items changed between runs.
+The client's chart of accounts (33 accounts) and vendor history (17 vendors) are in
+[`part_two_materials/`](part_two_materials/).
 
-| Run (reasoning) | Coding accuracy | Required flags | Must-review items sent to review | Ready to post, and right | Cost per item | Time per item |
-|---|---|---|---|---|---|---|
-| low, run 1 | 100% | 100% | 100% | 18 of 18 | $0.00054 | 4.2 s |
-| low, run 2 | 100% | 100% | 100% | 18 of 18 | $0.00048 | 3.9 s |
-| low, run 3 | 100% | 100% | 100% | 18 of 18 | $0.00048 | 3.7 s |
-| none | 100% | 100% | 100% | 18 of 18 | $0.00029 | 2.0 s |
-| medium | 100% | 100% | 100% | 18 of 18 | $0.00045 | 3.3 s |
+Each sample set was given for its own task, so a document only counts as Pinecrest's if something
+on it ties it to Pinecrest:
 
-- **Cost:** a full run of 51 items costs $0.014–0.026.
-- **Repeatability:** across the three low-effort runs, 7 items changed their suggested account or
-  tax code. All 7 are unclear items (unknown cheques, deposits, the NSF reversal) that every run
-  sent to review. No ready-to-post item changed.
-- **Caveat:** the sample set is small, so these numbers say the design works, not that the model
-  is right 100% of the time.
+| Document | Evidence | Used |
+|---|---|---|
+| Statement 2 (card) | Issued to **Pinecrest Bakery Inc.**, card ending 0000 | Yes |
+| Receipts R01–R16 | "Visa ending 0000" matches the card; the vendor history describes them ("receipts show fuel and tax lines", "bill not paid yet") | Yes |
+| Statement 1 (bank) | Issued to **Harbourview Landscaping Ltd** at Maple Northern Bank; Pinecrest's chart says its bank is TD | No |
+| Statement 3 (bank) | Issued to Northgate Auto Repair | No |
+| Cheques 1001–1010 | Nothing names the business that wrote them; three banks, none TD; no payee in the vendor history | No |
 
-### Tests
+The agent skips a statement issued to another business by itself, with a warning. A cheque doesn't
+show who wrote it, so the agent can't check that: leave cheques out unless they're the client's.
 
-[`tests/test_agent.py`](tests/test_agent.py) has 17 offline tests. The model is replaced by
-PydanticAI's `FunctionModel`, so they need no network and cost nothing. They cover:
-- loading, vendor matching, building items and matching receipts;
-- duplicates, the sign mismatch and the entity mismatch;
-- HST math, the output validator, the confidence gate and the scorer.
+So the chart and history were applied to Pinecrest's card statement and the 16 receipts, which
+makes **25 items**:
+- **22 ready to post:**
+  - 8 receipts matched to their card lines;
+  - 9 card lines with no receipt;
+  - 4 receipts paid by debit;
+  - 1 unpaid bill.
+- **3 sent to review:** the 2 duplicate receipts, and the receipt whose card line is a return.
 
-The main test replays the answer key through the whole pipeline, with a stand-in model that
-answers exactly as the key does. The resulting `entries.csv` must score 100%, so everything around
-the model is verified.
+To see the items, open the saved copy of one run in [`results/part2/`](results/part2/):
+- [`entries.csv`](results/part2/entries.csv): all 25 items. The `needs_review` column is `no` for
+  the 22 ready to post and `yes` for the 3 sent to review. Each row also has the agent's coding,
+  its flags and its explanation.
+- [`review.csv`](results/part2/review.csv): the items a person must act on, each with its reasons.
+  It has 7 rows: the 3 sent to review, then 4 ready-to-post card lines (Coffee Roasters, Cloud
+  Bakery POS, City Gas & Electric, Telecom) that only need a receipt from the client.
+- [`run_report.json`](results/part2/run_report.json): the cost, timing and flag counts for that run.
 
-[`tests/test_agent_live.py`](tests/test_agent_live.py) runs the real model. It is skipped by
-default; run it with `uv run pytest -m live`.
+Runs of your own go to `output/part2/`, which isn't committed.
+
+Cases the agent handled correctly:
+
+| Item | Suggested |
+|---|---|
+| R02, R15 (duplicates of R01, R06) | Set aside, not posted |
+| R08 (receipt looks like a sale; its card line is a return) | Refund, HST reversed, flagged |
+| R16 (unpaid invoice) | Bill to Accounts Payable, 6800 Equipment Lease |
+| R05, R06, R12, R13 (paid by debit) | Expenses paid from chequing (1000), noted as unconfirmed because no Pinecrest bank statement was provided |
+| Card payments | Transfers from chequing, no HST |
+| SearchCo ads | Exempt, following the vendor history over the account's HST 13% default |
+
+Scored against [`tests/expected_part2/entries.csv`](tests/expected_part2/entries.csv) over 3 runs:
+
+| Measure | Result |
+|---|---|
+| Coding accuracy (all 25 items) | 100% in every run |
+| Required flags found | 100% in every run |
+| Ready-to-post items that were right | 22 of 22 in every run |
+| Sent to review unnecessarily | 0 |
+| Items whose coding changed between runs | 0 |
+| Cost per run (25 items) | $0.004–0.006, about $0.0002 per item |
+| Time per run | 5–6 seconds |
+
+Two caveats:
+- **I wrote the answer key myself.** Which documents count as Pinecrest's, and whether my answers differ with Markietha/expert opinon
+  needs confirming. I asked/will ask in my Friday update.
+- **The four debit payments are unconfirmed.** No Pinecrest bank statement was provided, so those
+  receipts can't be matched to bank lines. They post as paid from chequing, with a note.
+
+Tests: [`tests/test_agent.py`](tests/test_agent.py) has 19 offline tests that need no API key. To run
+the real model (under a cent), use `uv run pytest -m live`.
