@@ -107,8 +107,13 @@ class Item(BaseModel):
     payment: str
     paid_with: Literal["card", "bank"] | None = None
     duplicate_of: str | None = None
+    held: bool = False
     vendor_matches: list[VendorMatch] = Field(default_factory=list)
     flags: list[Flag] = Field(default_factory=list)
+
+    @property
+    def not_posted(self) -> bool:
+        return self.duplicate_of is not None or self.held
 
     @property
     def sources(self) -> str:

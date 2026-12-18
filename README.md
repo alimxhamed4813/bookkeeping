@@ -291,7 +291,7 @@ chart of accounts + vendor history ───────────────
 | Step | Code | What it does |
 |---|---|---|
 | Load | [`load.py`](src/bookkeeping/agent/load.py) | Reads the chart of accounts, vendor history, statements and Part 1 CSVs |
-| Match | [`match.py`](src/bookkeeping/agent/match.py) | Skips statements issued to another business. Sets duplicates aside. Matches each receipt to its statement line: same amount, close date, similar vendor name, and card or bank as the receipt says. |
+| Match | [`match.py`](src/bookkeeping/agent/match.py) | Skips statements issued to another business. Sets duplicates aside. Matches each receipt to its statement line: same amount, close date, similar vendor name, and card or bank as the receipt says. Holds out a paid receipt dated outside every one of the client's statement periods. |
 | Agent | [`coding_agent.py`](src/bookkeeping/agent/coding_agent.py), prompt in [`coding_v2.md`](src/bookkeeping/agent/prompts/coding_v2.md) | One model call per item. It chooses the treatment, account and tax code, and explains why. A validator sends back answers that break the chart's rules. |
 | Rules | [`rules.py`](src/bookkeeping/agent/rules.py) | Computes the HST amounts and raises the remaining flags. Any review flag, or an agent that isn't highly confident, holds the item for review. |
 | Commands | [`run.py`](src/bookkeeping/agent/run.py), [`evaluate.py`](src/bookkeeping/agent/evaluate.py) | `agent` codes the items; `agent-eval` scores them against an answer key |
@@ -302,9 +302,9 @@ it. Each flag has a code (in the `flags` column of `entries.csv`) and a plain-En
 
 | Kind | Effect | Codes |
 |---|---|---|
-| Review | Holds the item: it is **sent to review** instead of being ready to post | `DUPLICATE`, `SIGN_MISMATCH` (receipt says purchase, card line says return), `NEW_VENDOR`, `MISC_ACCOUNT` (coded to 7200), `AGENT_CONCERN` (the agent raised a concern and isn't highly confident), `ENTITY_MISMATCH` (only with `--include-other-businesses`), plus `AMBIGUOUS_MATCH`, `PAYMENT_NOT_FOUND`, `HISTORY_CONFLICT` and `ARITHMETIC`, which never came up on the samples |
+| Review | Holds the item: it is **sent to review** instead of being ready to post | `DUPLICATE`, `OUT_OF_PERIOD` (a paid receipt dated outside the client's statement period; not posted), `SIGN_MISMATCH` (receipt says purchase, card line says return), `NEW_VENDOR`, `MISC_ACCOUNT` (coded to 7200), `AGENT_CONCERN` (the agent raised a concern and isn't highly confident), `ENTITY_MISMATCH` (only with `--include-other-businesses`), plus `AMBIGUOUS_MATCH`, `PAYMENT_NOT_FOUND`, `HISTORY_CONFLICT` and `ARITHMETIC`, which never came up on the samples |
 | Documents | The item can still post; ask the client for the receipt | `RECEIPT_MISSING` (HST claimed with no receipt) |
-| Note | Shown, but changes nothing | `PAYMENT_UNCONFIRMED` (receipt says it was paid, but no statement for that date was provided), `AGENT_NOTE` (a concern from a highly confident agent) |
+| Note | Shown, but changes nothing | `PAYMENT_UNCONFIRMED` (receipt says it was paid, but no statement with a period was provided at all), `AGENT_NOTE` (a concern from a highly confident agent) |
 
 An item is sent to review (`needs_review` = yes) if it has any review flag, or if the agent isn't
 highly confident. Everything else is ready to post.
@@ -319,9 +319,13 @@ highly confident. Everything else is ready to post.
 
 ```bash
 uv run agent --client part_two_materials \
-  --statements "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" \
+  --statements "examples/Sample Statement 1 - Maple Northern Bank chequing.pdf" \
+               "examples/Sample Statement 2 - Lakeshore Trust business credit card.pdf" \
   --receipts part_one_examples/part_one_reciepts
 ```
+
+Statement 1 is Harbourview's, so it is skipped. It is passed only as evidence: when a held-out
+receipt matches one of its lines, the review reason says so.
 
 - `--client`: the folder holding the chart of accounts and vendor history CSVs.
 - `--receipts`, `--cheques`: a folder of documents, or a CSV from `capture.py`.
@@ -362,52 +366,54 @@ show who wrote it, so the agent can't check that: leave cheques out unless they'
 
 So the chart and history were applied to Pinecrest's card statement and the 16 receipts, which
 makes **25 items**:
-- **22 ready to post:**
+- **18 ready to post:**
   - 8 receipts matched to their card lines;
   - 9 card lines with no receipt;
-  - 4 receipts paid by debit;
   - 1 unpaid bill.
-- **3 sent to review:** the 2 duplicate receipts, and the receipt whose card line is a return.
+- **7 sent to review:**
+  - the 2 duplicate receipts;
+  - the receipt whose card line is a return;
+  - the 4 debit receipts dated outside Pinecrest's statement period, held out of the entries.
 
 To see the items, open the saved copy of one run in [`results/part2/`](results/part2/):
 - [`entries.csv`](results/part2/entries.csv): all 25 items. The `needs_review` column is `no` for
-  the 22 ready to post and `yes` for the 3 sent to review. Each row also has the agent's coding,
+  the 18 ready to post and `yes` for the 7 sent to review. Each row also has the agent's coding,
   its flags and its explanation.
 - [`review.csv`](results/part2/review.csv): the items a person must act on, each with its reasons.
-  It has 7 rows: the 3 sent to review, then 4 ready-to-post card lines (Coffee Roasters, Cloud
+  It has 11 rows: the 7 sent to review, then 4 ready-to-post card lines (Coffee Roasters, Cloud
   Bakery POS, City Gas & Electric, Telecom) that only need a receipt from the client.
 - [`run_report.json`](results/part2/run_report.json): the cost, timing and flag counts for that run.
 
 Runs of your own go to `output/part2/`, which isn't committed.
 
-Cases the agent handled correctly:
-
-| Item | Suggested |
-|---|---|
-| R02, R15 (duplicates of R01, R06) | Set aside, not posted |
-| R08 (receipt looks like a sale; its card line is a return) | Refund, HST reversed, flagged |
-| R16 (unpaid invoice) | Bill to Accounts Payable, 6800 Equipment Lease |
-| R05, R06, R12, R13 (paid by debit) | Expenses paid from chequing (1000), noted as unconfirmed because no Pinecrest bank statement was provided |
-| Card payments | Transfers from chequing, no HST |
-| SearchCo ads | Exempt, following the vendor history over the account's HST 13% default |
-
-Scored against [`tests/expected_part2/entries.csv`](tests/expected_part2/entries.csv) over 3 runs:
+Scored against my answer key, [`tests/expected_part2/entries.csv`](tests/expected_part2/entries.csv),
+over 3 runs:
 
 | Measure | Result |
 |---|---|
 | Coding accuracy (all 25 items) | 100% in every run |
 | Required flags found | 100% in every run |
-| Ready-to-post items that were right | 22 of 22 in every run |
+| Ready-to-post items that were right | 18 of 18 in every run |
 | Sent to review unnecessarily | 0 |
 | Items whose coding changed between runs | 0 |
-| Cost per run (25 items) | $0.004–0.006, about $0.0002 per item |
-| Time per run | 5–6 seconds |
+| Cost per run (19 items sent to the model) | $0.003–0.006, about $0.0002 per item |
+| Time per run | 5 seconds |
 
-Two caveats:
-- **I wrote the answer key myself.** Which documents count as Pinecrest's, and whether my answers differ with Markietha/expert opinon
-  needs confirming. I asked/will ask in my Friday update.
-- **The four debit payments are unconfirmed.** No Pinecrest bank statement was provided, so those
-  receipts can't be matched to bank lines. They post as paid from chequing, with a note.
+### Choices that aren't obvious
 
-Tests: [`tests/test_agent.py`](tests/test_agent.py) has 19 offline tests that need no API key. To run
+Go Fig asked me to keep my own answer key and explain the choices behind it. Each row's
+`rationale` column in the key gives the reason for that item; the ones that need explaining are:
+
+| Item | Choice | Why |
+|---|---|---|
+| R05, R06, R12, R13 (paid by debit) | **Not posted**; sent to review (`OUT_OF_PERIOD`) | They are dated 16/12/2025 to 12/01/2026, outside Pinecrest's statement period (06/09/2026 to 05/10/2026), and each amount matches a line on Harbourview Landscaping's chequing statement. Go Fig chose to hold them out rather than post them as paid from chequing. |
+| R02, R15 | Not posted (`DUPLICATE`) | Same vendor, date, items and total as R01 and R06. The first copy posts; the repeat is held so it isn't counted twice. |
+| R08 | **Refund** to 5100, HST 3.74 reversed, sent to review | The receipt reads like a sale, but its card line is `RETURN ... CR` (money in). The statement shows what actually happened, so it's coded as a refund, and the mismatch is flagged for a person to confirm. |
+| R16 | **Bill** to Accounts Payable (2000), 6800, HST 65.00 | The invoice shows no payment (due in 30 days), so it's a bill, not an expense. The HST is on the invoice, so it's claimed now. |
+| 9 card lines with no receipt | Posted; 4 flagged `RECEIPT_MISSING` | Recurring vendors in the history, so they're coded from the history and not held. Where HST is claimed without a receipt, it's estimated as 13/113 of the total and the client is asked for the receipt. |
+| SearchCo ads (1010-10) | **Exempt** | The vendor history says Exempt, which overrides account 6000's HST 13% default. Where the history and the account default disagree, the history wins. |
+| Foreign transaction fee, interest | Exempt, 6150 and 7000 | Card fees and interest, Exempt in both the chart and the history. |
+| Card payments (1010-03, 1010-13) | **Transfer** from chequing (1000), Out of scope | Money moving between Pinecrest's own accounts: not income or an expense, and no HST. |
+
+Tests: [`tests/test_agent.py`](tests/test_agent.py) has 21 offline tests that need no API key. To run
 the real model (under a cent), use `uv run pytest -m live`.

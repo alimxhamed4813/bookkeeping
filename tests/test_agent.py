@@ -39,13 +39,14 @@ OTHER_BUSINESS_STATEMENT = ROOT / "examples" / "Sample Statement 1 - Maple North
 def setup():
     chart_path, vendors_path, client = find_client_files(ROOT / "part_two_materials")
     chart, vendors = load_chart(chart_path), load_vendors(vendors_path)
-    statements = load_statements(STATEMENTS, chart)  # both have a text layer: no OCR needed
+    # Both have a text layer: no OCR needed. Harbourview's statement is set aside, but kept as evidence.
+    statements, other = split_by_holder(load_statements([OTHER_BUSINESS_STATEMENT, *STATEMENTS], chart), client)
     part1 = TESTS / "expected_outputs"
     items = build_items(
         statements,
         load_receipts(part1 / "receipts.csv"), load_duplicates(part1 / "receipt_duplicates.csv"),
         [], {},
-        vendors, client,
+        vendors, client, other_statements=other,
     )
     return client, chart, vendors, statements, items
 
@@ -89,12 +90,28 @@ def test_receipts_match_their_statement_lines(setup):
     assert items["R16"].line is None and items["R16"].payment.startswith("not paid")
 
 
-def test_debit_receipts_without_a_bank_statement_are_noted_not_held(setup):
+def test_debit_receipts_outside_the_period_are_held_for_review(setup):
     items = {i.item_id: i for i in setup[4]}
-    for receipt_id in ("R05", "R06", "R12", "R13"):
+    for receipt_id, line_id in (("R05", "1000-06"), ("R06", "1000-19"), ("R12", "1000-02"), ("R13", "1000-14")):
         item = items[receipt_id]
-        assert item.line is None and item.paid_with == "bank"
-        assert [(f.code, f.severity) for f in item.flags] == [("PAYMENT_UNCONFIRMED", "note")]
+        assert item.held and item.not_posted and item.line is None
+        assert [(f.code, f.severity) for f in item.flags] == [("OUT_OF_PERIOD", "review")]
+        assert "06/09/2026 to 05/10/2026" in item.flags[0].reason
+        assert line_id in item.flags[0].reason and "HARBOURVIEW LANDSCAPING LTD." in item.flags[0].reason
+
+
+def test_out_of_period_needs_only_the_clients_statements(setup):
+    client, chart, vendors, statements, _ = setup
+    receipts = load_receipts(TESTS / "expected_outputs" / "receipts.csv")
+    r05 = next(i for i in build_items(statements, receipts, {}, [], {}, vendors, client) if i.item_id == "R05")
+    assert r05.held and "Harbourview" not in r05.flags[0].reason.title()  # no other statement given: period only
+
+
+def test_debit_receipts_with_no_statements_at_all_are_noted_not_held(setup):
+    client, _, vendors, _, _ = setup
+    receipts = load_receipts(TESTS / "expected_outputs" / "receipts.csv")
+    r05 = next(i for i in build_items([], receipts, {}, [], {}, vendors, client) if i.item_id == "R05")
+    assert not r05.held and [(f.code, f.severity) for f in r05.flags] == [("PAYMENT_UNCONFIRMED", "note")]
 
 
 def test_duplicates_and_sign_mismatch_are_flagged(setup):
@@ -199,7 +216,8 @@ def test_a_perfect_agent_reproduces_the_answer_key(setup, key, tmp_path):
     assert result["sent_to_review_unnecessarily"] == []
     assert result["unflagged_precision"] == "100.0%"
     by_id = {e.item_id: e for e in entries}
-    assert by_id["R05"].bank_account == "1000" and not by_id["R05"].needs_review  # debit, no bank statement
+    assert by_id["R05"].treatment == "not_posted" and by_id["R05"].needs_review  # held out: outside the period
+    assert not any(t["item_id"] == "R05" for t in traces)  # and never sent to the model
 
     # review.csv: every flagged item, review first, then the missing-receipt follow-ups.
     with (tmp_path / "review.csv").open() as f:

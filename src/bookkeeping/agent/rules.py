@@ -79,7 +79,7 @@ def make_entry(item: Item, coding: Coding | None, chart: dict[str, Account], cos
     if coding is None:
         return Entry(
             item_id=item.item_id, sources=item.sources, date=date, description=item.description,
-            treatment="not_posted" if item.duplicate_of else "", account="", account_name="", tax_code="",
+            treatment="not_posted" if item.not_posted else "", account="", account_name="", tax_code="",
             amount=f"{item.amount:.2f}", hst="", net="", bank_account="", confidence="low",
             needs_review=True, flags=item.flags, explanation="; ".join(f.reason for f in item.flags),
             cost_usd=cost, seconds=seconds,

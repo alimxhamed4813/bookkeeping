@@ -25,7 +25,9 @@ pytestmark = [
 def test_live_run_meets_the_bar(tmp_path):
     assert main([
         "--client", str(ROOT / "part_two_materials"),
-        "--statements", str(ROOT / "examples" / "Sample Statement 2 - Lakeshore Trust business credit card.pdf"),
+        "--statements",
+        str(ROOT / "examples" / "Sample Statement 1 - Maple Northern Bank chequing.pdf"),
+        str(ROOT / "examples" / "Sample Statement 2 - Lakeshore Trust business credit card.pdf"),
         "--receipts", str(TESTS / "expected_outputs" / "receipts.csv"),
         "-o", str(tmp_path),
     ]) == 0

@@ -6,6 +6,8 @@ from decimal import Decimal
 
 from rapidfuzz import fuzz, process, utils
 
+from ..parsing import format_date
+
 from .models import Cheque, Item, Receipt, Statement, StatementLine, Vendor, VendorMatch
 
 DAYS_BEFORE = 3
@@ -61,9 +63,11 @@ def build_items(
     cheque_duplicates: dict[str, str],
     vendors: list[Vendor],
     client: str,
+    other_statements: list[Statement] = (),
 ) -> list[Item]:
     used: set[str] = set()
     all_lines = [line for s in statements for line in s.lines]
+    other_lines = [line for s in other_statements for line in s.lines]
     items: list[Item] = []
 
     for receipt in receipts:
@@ -76,7 +80,7 @@ def build_items(
             item.flag("DUPLICATE", f"Same vendor, date, items and total as {original}; not posted.")
             items.append(item)
             continue
-        items.append(_receipt_item(receipt, statements, all_lines, used))
+        items.append(_receipt_item(receipt, statements, all_lines, other_lines, used, client))
 
     for cheque in cheques:
         if cheque.number in cheque_duplicates:
@@ -107,7 +111,25 @@ def build_items(
     return items
 
 
-def _receipt_item(receipt: Receipt, statements: list[Statement], all_lines: list[StatementLine], used: set[str]) -> Item:
+def _line_candidates(receipt: Receipt, kind: str, lines: list[StatementLine], used: set[str]) -> list[StatementLine]:
+    return [
+        line for line in lines
+        if line.line_id not in used
+        and line.kind == kind
+        and abs(line.amount) == receipt.total
+        and receipt.date - timedelta(days=DAYS_BEFORE) <= line.date <= receipt.date + timedelta(days=DAYS_AFTER)
+        and _same_vendor(line.description, receipt.vendor)
+    ]
+
+
+def _period(statement: Statement) -> str:
+    return f"{format_date(statement.period_start)} to {format_date(statement.period_end)}"
+
+
+def _receipt_item(
+    receipt: Receipt, statements: list[Statement], all_lines: list[StatementLine], other_lines: list[StatementLine],
+    used: set[str], client: str,
+) -> Item:
     kind = payment_kind(receipt.paid_by)
     item = Item(
         item_id=receipt.number, date=receipt.date, description=receipt.vendor, amount=-receipt.total,
@@ -118,28 +140,37 @@ def _receipt_item(receipt: Receipt, statements: list[Statement], all_lines: list
         return item
     item.paid_with = kind
 
-    candidates = [
-        line for line in all_lines
-        if line.line_id not in used
-        and line.kind == kind
-        and abs(line.amount) == receipt.total
-        and receipt.date - timedelta(days=DAYS_BEFORE) <= line.date <= receipt.date + timedelta(days=DAYS_AFTER)
-        and _same_vendor(line.description, receipt.vendor)
-    ]
+    candidates = _line_candidates(receipt, kind, all_lines, used)
     if not candidates:
         covering = [s for s in statements if s.kind == kind and _in_period(s, receipt.date)]
+        dated = [s for s in statements if s.period_start is not None]
         if covering:
             item.payment = f"paid by {receipt.paid_by}; no matching {kind} statement line"
             item.flag(
                 "PAYMENT_NOT_FOUND",
                 f"Receipt says paid by {receipt.paid_by}, but no line for {receipt.total} appears on "
-                f"{covering[0].path.split('/')[-1]}, which covers {receipt.date}.",
+                f"{covering[0].path.split('/')[-1]}, which covers {format_date(receipt.date)}.",
             )
+        elif dated and not any(_in_period(s, receipt.date) for s in dated):
+            item.held = True
+            item.payment = f"paid by {receipt.paid_by}; held out: dated outside {client}'s statement periods"
+            reason = (
+                f"Dated {format_date(receipt.date)}, outside {client}'s statement period "
+                f"({'; '.join(_period(s) for s in dated)})."
+            )
+            elsewhere = _line_candidates(receipt, kind, other_lines, set())
+            if elsewhere:
+                line = elsewhere[0]
+                reason += (
+                    f" Its amount matches line {line.line_id} ({line.description}, {format_date(line.date)}) "
+                    f"on {line.statement}, which is issued to {line.holder.rstrip('.')}."
+                )
+            item.flag("OUT_OF_PERIOD", reason + " Not posted: confirm which business it belongs to.")
         else:
             item.payment = f"paid by {receipt.paid_by}; no {kind} statement was provided for this date"
             item.flag(
                 "PAYMENT_UNCONFIRMED",
-                f"Receipt says paid by {receipt.paid_by}, but no {kind} statement covering {receipt.date} was "
+                f"Receipt says paid by {receipt.paid_by}, but no {kind} statement covering {format_date(receipt.date)} was "
                 f"provided, so the payment can't be confirmed.",
                 severity="note",
             )

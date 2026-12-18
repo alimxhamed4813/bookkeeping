@@ -44,7 +44,7 @@ async def code_items(
 
     async def one(item: Item) -> Entry:
         nonlocal spent
-        if item.duplicate_of:
+        if item.not_posted:
             return make_entry(item, None, deps.chart)
         async with semaphore:
             if spent >= max_cost:
@@ -171,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     items = build_items(
         statements, receipts, load_duplicates(receipt_dups) if receipt_dups else {},
         cheques, load_duplicates(cheque_dups) if cheque_dups else {}, vendors, client,
+        other_statements=[] if args.include_other_businesses else skipped,
     )
     agent = build_agent(client, chart, vendors)
     deps = Deps(chart=chart, vendors=vendors, lines=[line for s in statements for line in s.lines])
